@@ -30,6 +30,9 @@ void tile_take_refresh_stats(int* count, long long* pixels, double* ms);
 int tile_take_full_refreshes();
 int tile_set_center(int tile, int flags);
 int tile_set_center_offset(int tile, int flags, int offsetX, int offsetY);
+// map_scroll: undo a scroll step the HRP map edge stopped (see tile_edge_clamp_view).
+void tile_view_save();
+void tile_view_restore();
 void tile_toggle_roof(int a1);
 int tile_roof_visible();
 // Debug overlay: draw a red ring at the given hex-tile radius around obj_dude (0 = off)

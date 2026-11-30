@@ -8716,6 +8716,10 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
     // as its move blip ("I hear a blip, cursor shows, but the highlight doesn't move").
     float x = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX) / GPUI_AXIS_MAX;
     float y = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY) / GPUI_AXIS_MAX;
+    if (fp_view_owns_right_stick()) {
+        x = 0.0f; // through his eyes the right stick looks about (fp_view_steer): no pointer, no picking
+        y = 0.0f;
+    }
     float mag = sqrtf(x * x + y * y);
 
     // RIGHT STICK PICKS THE INTERACTABLE, mirroring what it already does for enemies while locked:

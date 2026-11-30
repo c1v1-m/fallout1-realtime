@@ -28,7 +28,7 @@ You need your own copy of Fallout from [Steam](https://store.steampowered.com/ap
 - Hold BACK and you run to the nearest exit. Where the exits lead to more than one place, a wheel lets you pick where to go.
 - Autosaves when you reach a new place or a quest moves on, and a quick save on the controller.
 - On the Steam Deck it starts straight from the Steam library, in Game Mode.
-- Widescreen at the original scale, smooth movement and VSync.
+- Widescreen at the original scale, smooth movement and VSync. The wider view stops at the edge of the map, using the map edges of the High Resolution Patch that comes with the Steam version.
 - A MODS page in the options, where most of this can be switched back toward the original. To open it, pause the game, open Preferences and press X (M on the keyboard).
 
 ## Install

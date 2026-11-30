@@ -122,6 +122,8 @@ bool combat_rt_get_cam_lean();
 void combat_rt_set_flinch_chance(float factor);
 float combat_rt_get_flinch_chance();
 float combat_rt_get_cam_smooth();
+// The Master's scream's camera shake this frame (px added to the 2D view's offset), read-only.
+void combat_rt_cam_shake(float* x, float* y);
 void combat_rt_set_knockdown_agility(float factor);
 float combat_rt_get_knockdown_agility();
 void combat_rt_set_door_magnet(float strength);
@@ -151,6 +153,40 @@ void combat_rt_set_blast_ring(int mode);
 int combat_rt_get_blast_ring();
 // actions.cc, as a projectile's flight is launched: the tile it flies to (where its blast ring sits).
 void combat_rt_flight_launched(Object* projectile, int tile);
+
+// What the tile overlay paints (rt_world_overlay), read-only, for the F8 view (fp_view.cc), which covers
+// the 2D frame's map rows and draws them again where the 3D shows their points.
+// A bullet tracer in the air: its two ends as offsets from two tiles' centres (the gun on the shooter, the
+// far end on the body or past it, a burst's fan included), and how far along that line its tail and head
+// are now (0 = the gun, 1 = the far end; the 2D's own sums, so the speed and length are his).
+typedef struct CombatRtTracerView {
+    int elevation;
+    int fromTile;
+    int toTile;
+    int fromOffX; // px from the from-tile's centre
+    int fromOffY;
+    int toOffX; // px from the to-tile's centre
+    int toOffY;
+    float tail;
+    float head;
+    int thick; // px
+    bool pellet; // a round thick x thick dot, not a streak
+    int color; // palette indices: the streak; its underline and a lone pellet's dark pixel, -1 = none
+    int underline;
+    int shadow;
+} CombatRtTracerView;
+// Fills up to `max` tracers in the air now; returns how many.
+int combat_rt_tracer_views(CombatRtTracerView* out, int max);
+#define COMBAT_RT_RING_VIEW_DOTS 24
+// A blast ring: its dots' middles in px from the centre hex's top-left (tile_coord's spot), each a 3 x 3 dot.
+typedef struct CombatRtBlastRingView {
+    int tile;
+    int elevation;
+    int color;
+    int dotCount;
+    int dots[COMBAT_RT_RING_VIEW_DOTS][2];
+} CombatRtBlastRingView;
+int combat_rt_blast_ring_views(CombatRtBlastRingView* out, int max);
 bool combat_rt_weapon_amnesty();
 bool combat_rt_critter_fighting(Object* critter);
 bool combat_rt_fm_foreign_touch();

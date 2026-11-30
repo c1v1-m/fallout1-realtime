@@ -1,0 +1,19 @@
+# Map edges (2026-10-28, ported from fallout2-ce): DESERT1 is far wider than the view. With the dude 112 px
+# from the left end of its HRP edge (left tile 11324) the camera stops at the edge instead of following him
+# into the black past it (shot 1); walked up-right to the top edge it stops there too (shot 2). The exit
+# grid lies right past the left edge, so he cannot be walked beyond it here (screen-edges-adytum covers
+# the dude outside an area). ⚠️ Do not start him deeper in a corner: the vanilla scroll blockers refuse to
+# centre there, nothing is redrawn and the first shot is a stale frame. Screenshots:
+# build/Release/screenshots/scr*.bmp (the test folder needs Steam's DATA\MAPS\*.edg in data\MAPS).
+name screen-edges-desert
+map DESERT1.MAP
+seed 1
+duration 11
+
+dude tile 11520 rot 2
+
+shot 1500
+walkto 2000 9494
+shot 9500
+
+expect map-edges\] map=DESERT1 ver=1 ok=1 rects=1/0/0

@@ -2,14 +2,18 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <stdio.h>
 #include <string.h>
 
 #define _USE_MATH_DEFINES
 #include <math.h>
 
+#include <algorithm>
+
 #include <SDL.h>
 
 #include "game/config.h"
+#include "game/game_trace.h"
 #include "game/gconfig.h"
 #include "game/gmouse.h"
 #include "game/light.h"
@@ -17,6 +21,7 @@
 #include "game/object.h"
 #include "platform_compat.h"
 #include "plib/color/color.h"
+#include "plib/db/db.h"
 #include "plib/gnw/debug.h"
 #include "plib/gnw/grbuf.h"
 #include "plib/gnw/input.h"
@@ -529,6 +534,322 @@ void tile_refresh_display()
     }
 }
 
+// Realtime build: the High Resolution Patch's map edges. Vanilla's scroll blockers stop the CENTRE
+// tile where a 640x480 view just reaches the end of the art; our 853 px wide view (768 on the Deck)
+// then shows a strip past it on both sides (CE's bounds_render blacks most of it out, the view still
+// slides into the black). The HRP fixed exactly that with one maps\<map>.edg per map (68 of them,
+// loose in Steam's DATA\MAPS): per elevation, the tiles at the left, top, right and bottom extremes
+// of the area the player may see. fallout1-ce never read them. Here the view is clamped into that
+// area (centred on it where it is narrower than the window) and what still lies outside it is
+// painted black. f1_res.ini [MAPS] keeps the HRP's own switches: IGNORE_MAP_EDGES=1 drops the clamp,
+// EDGE_CLIPPING_ON=0 the black. No .edg (no HRP installed) = vanilla behaviour. Ported from
+// fallout2-ce (2026-10-27, "při hraní vidím za mapu").
+//
+// File (big-endian ints): 'EDGE', version (1 or 2), then for elevations 0..2: the elevation number,
+// [version 2: a square rect (4) + a clip value (1) -- not used, sfall ignores them too], and one or
+// more rects of 4 tile numbers (left, top, right, bottom) -- a rect followed by the SAME elevation
+// number again is a further area of that elevation (maps made of separate parts, e.g. LAADYTUM).
+#define TILE_EDGE_MAX_RECTS 8
+#define TILE_EDGE_MAGIC 0x45444745 // 'EDGE'
+
+typedef struct TileEdgeRect {
+    int left;
+    int top;
+    int right;
+    int bottom;
+} TileEdgeRect;
+
+static TileEdgeRect tile_edges[ELEVATION_COUNT][TILE_EDGE_MAX_RECTS];
+static int tile_edge_count[ELEVATION_COUNT];
+static int tile_edge_active = 0;
+static char tile_edge_map_name[sizeof(map_data.name) + 1] = "\x01";
+static bool tile_edge_config_read = false;
+static bool tile_edge_clamp_on = true;
+static bool tile_edge_clip_on = true;
+static bool tile_edge_clamp_deferred = false;
+
+// db_freadInt does not tell EOF from a read, and the loader needs it (the list simply ends after elevation 2).
+static bool tile_edge_read_int(DB_FILE* stream, int* value)
+{
+    unsigned char b[4];
+    if (db_fread(b, 1, 4, stream) != 4) {
+        return false;
+    }
+    *value = (int)(((unsigned int)b[0] << 24) | ((unsigned int)b[1] << 16) | ((unsigned int)b[2] << 8) | b[3]);
+    return true;
+}
+
+static void tile_edges_load()
+{
+    if (!tile_edge_config_read) {
+        tile_edge_config_read = true;
+        Config config;
+        if (config_init(&config)) {
+            if (config_load(&config, "f1_res.ini", false)) {
+                int value;
+                if (config_get_value(&config, "MAPS", "IGNORE_MAP_EDGES", &value)) {
+                    tile_edge_clamp_on = value == 0;
+                }
+                if (config_get_value(&config, "MAPS", "EDGE_CLIPPING_ON", &value)) {
+                    tile_edge_clip_on = value != 0;
+                }
+            }
+            config_exit(&config);
+        }
+    }
+
+    char name[sizeof(map_data.name) + 1];
+    strncpy(name, map_data.name, sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    char* dot = strchr(name, '.');
+    if (dot != NULL) {
+        *dot = '\0';
+    }
+    if (compat_stricmp(name, tile_edge_map_name) == 0) {
+        return;
+    }
+    strcpy(tile_edge_map_name, name);
+    for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+        tile_edge_count[elevation] = 0;
+    }
+    tile_edge_active = 0;
+    if (name[0] == '\0') {
+        return;
+    }
+
+    char path[COMPAT_MAX_PATH];
+    snprintf(path, sizeof(path), "MAPS\\%s.edg", name);
+    DB_FILE* stream = db_fopen(path, "rb");
+    if (stream == NULL) {
+        trace_event(TRACE_FLOW, "map-edges", "map=%s none", name);
+        return;
+    }
+
+    bool ok = true;
+    int magic;
+    int version = 0;
+    int tag = -1;
+    if (!tile_edge_read_int(stream, &magic) || magic != TILE_EDGE_MAGIC
+        || !tile_edge_read_int(stream, &version) || (version != 1 && version != 2)
+        || !tile_edge_read_int(stream, &tag)) {
+        ok = false;
+    }
+    for (int elevation = 0; ok && elevation < ELEVATION_COUNT; elevation++) {
+        if (tag != elevation) {
+            ok = false;
+            break;
+        }
+        if (version == 2) {
+            int unused;
+            for (int index = 0; index < 5; index++) {
+                if (!tile_edge_read_int(stream, &unused)) {
+                    ok = false;
+                }
+            }
+        }
+        while (ok) {
+            int t[4];
+            for (int index = 0; index < 4; index++) {
+                if (!tile_edge_read_int(stream, &t[index]) || !TILE_IS_VALID(t[index])) {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                break;
+            }
+            // The HRP's "no edge" default is the whole 200x200 grid: nothing to clamp to.
+            bool whole = t[0] == 199 && t[1] == 0 && t[2] == 39800 && t[3] == 39999;
+            if (!whole && tile_edge_count[elevation] < TILE_EDGE_MAX_RECTS) {
+                TileEdgeRect* rect = &(tile_edges[elevation][tile_edge_count[elevation]++]);
+                rect->left = t[0];
+                rect->top = t[1];
+                rect->right = t[2];
+                rect->bottom = t[3];
+            }
+            if (!tile_edge_read_int(stream, &tag)) {
+                // The file ends after the last elevation's rects; anywhere else it is broken.
+                tag = -1;
+                if (elevation != ELEVATION_COUNT - 1) {
+                    ok = false;
+                }
+                break;
+            }
+            if (tag != elevation) {
+                break;
+            }
+        }
+    }
+    db_fclose(stream);
+
+    if (!ok) {
+        for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+            tile_edge_count[elevation] = 0;
+        }
+    }
+    trace_event(TRACE_FLOW, "map-edges", "map=%s ver=%d ok=%d rects=%d/%d/%d clamp=%d clip=%d", name, version, ok ? 1 : 0,
+        tile_edge_count[0], tile_edge_count[1], tile_edge_count[2], tile_edge_clamp_on ? 1 : 0, tile_edge_clip_on ? 1 : 0);
+}
+
+// One edge rect in CURRENT window coordinates, half-open [left, right) x [top, bottom): the left
+// tile's left corner to the right tile's right corner (a hex is 32x16 px).
+static void tile_edge_screen_rect(const TileEdgeRect* edge, TileEdgeRect* rect)
+{
+    int x;
+    int y;
+    tile_coord(edge->left, &x, &y, map_elevation);
+    rect->left = x;
+    tile_coord(edge->top, &x, &y, map_elevation);
+    rect->top = y;
+    tile_coord(edge->right, &x, &y, map_elevation);
+    rect->right = x + 32;
+    tile_coord(edge->bottom, &x, &y, map_elevation);
+    rect->bottom = y + 16;
+}
+
+// The active edge of this elevation in window coordinates, or false when it has none.
+static bool tile_edge_current_rect(TileEdgeRect* rect)
+{
+    if (map_elevation < 0 || map_elevation >= ELEVATION_COUNT || tile_edge_count[map_elevation] == 0) {
+        return false;
+    }
+    if (tile_edge_active >= tile_edge_count[map_elevation]) {
+        tile_edge_active = 0;
+    }
+    tile_edge_screen_rect(&(tile_edges[map_elevation][tile_edge_active]), rect);
+    return true;
+}
+
+// Limits `shift` so a point at `pos` (inside [low, high] before the shift) stays inside after it.
+static int tile_edge_keep_visible(int pos, int shift, int low, int high)
+{
+    if (pos < low || pos > high) {
+        return shift;
+    }
+    if (pos + shift < low) {
+        return low - pos;
+    }
+    if (pos + shift > high) {
+        return high - pos;
+    }
+    return shift;
+}
+
+// Shifts the view (both anchor pairs, like tile_set_center_offset) so it stays inside the current
+// map edge. Runs after every centring; continuous, so the realtime follow camera simply slides up
+// to the edge and stops there instead of stepping.
+static void tile_edge_clamp_view()
+{
+    tile_edges_load();
+    if (!tile_edge_clamp_on || map_elevation < 0 || map_elevation >= ELEVATION_COUNT || tile_edge_count[map_elevation] == 0) {
+        return;
+    }
+
+    // A map made of separate parts: the part holding the window's centre, else the nearest one.
+    int cx = buf_width / 2;
+    int cy = buf_length / 2;
+    int best = -1;
+    int bestDistance = 0;
+    for (int index = 0; index < tile_edge_count[map_elevation]; index++) {
+        TileEdgeRect r;
+        tile_edge_screen_rect(&(tile_edges[map_elevation][index]), &r);
+        int dx = cx < r.left ? r.left - cx : (cx >= r.right ? cx - r.right + 1 : 0);
+        int dy = cy < r.top ? r.top - cy : (cy >= r.bottom ? cy - r.bottom + 1 : 0);
+        if (best == -1 || dx + dy < bestDistance) {
+            best = index;
+            bestDistance = dx + dy;
+        }
+    }
+    tile_edge_active = best;
+
+    TileEdgeRect r;
+    tile_edge_screen_rect(&(tile_edges[map_elevation][best]), &r);
+
+    int shiftX = 0;
+    if (r.right - r.left <= buf_width) {
+        shiftX = (buf_width - (r.right - r.left)) / 2 - r.left;
+    } else if (r.left > 0) {
+        shiftX = -r.left;
+    } else if (r.right < buf_width) {
+        shiftX = buf_width - r.right;
+    }
+
+    int shiftY = 0;
+    if (r.bottom - r.top <= buf_length) {
+        shiftY = (buf_length - (r.bottom - r.top)) / 2 - r.top;
+    } else if (r.top > 0) {
+        shiftY = -r.top;
+    } else if (r.bottom < buf_length) {
+        shiftY = buf_length - r.bottom;
+    }
+
+    // The edge must never push the dude off the screen: where he stands past it (an HRP area does
+    // not always cover every walkable hex), the shift stops while he is still 48 px in (72 at the
+    // top, his sprite). Only when he was on screen before the shift, so a script's camera aimed
+    // elsewhere keeps its framing.
+    if (obj_dude != NULL && obj_dude->elevation == map_elevation && TILE_IS_VALID(obj_dude->tile)) {
+        int x;
+        int y;
+        tile_coord(obj_dude->tile, &x, &y, map_elevation);
+        x += 16 + obj_dude->x;
+        y += 8 + obj_dude->y;
+        shiftX = tile_edge_keep_visible(x, shiftX, 48, buf_width - 48);
+        shiftY = tile_edge_keep_visible(y, shiftY, 72, buf_length - 24);
+    }
+
+    tile_offx += shiftX;
+    tile_offy += shiftY;
+    square_offx += shiftX;
+    square_offy += shiftY;
+}
+
+// Paints what lies outside the current map edge black (EDGE_CLIPPING_ON), after the map is drawn
+// into `rect` and before the overlays.
+static void tile_edge_clip(const Rect* rect)
+{
+    if (!tile_edge_clip_on) {
+        return;
+    }
+    TileEdgeRect edge;
+    if (!tile_edge_current_rect(&edge)) {
+        return;
+    }
+
+    // The dude past the edge (see tile_edge_clamp_view) walks in the plain map, never in the black.
+    if (obj_dude != NULL && obj_dude->elevation == map_elevation && TILE_IS_VALID(obj_dude->tile)) {
+        int x;
+        int y;
+        tile_coord(obj_dude->tile, &x, &y, map_elevation);
+        if (x + 32 <= edge.left || x >= edge.right || y + 16 <= edge.top || y >= edge.bottom) {
+            return;
+        }
+    }
+
+    // `rect` is inclusive, `edge` half-open.
+    int left = rect->ulx;
+    int right = rect->lrx + 1;
+    int top = rect->uly;
+    int bottom = rect->lry + 1;
+
+    int bandTop = std::min(std::max(edge.top, top), bottom);
+    int bandBottom = std::max(std::min(edge.bottom, bottom), bandTop);
+    if (bandTop > top) {
+        buf_fill(buf + top * buf_full + left, right - left, bandTop - top, buf_full, 0);
+    }
+    if (bottom > bandBottom) {
+        buf_fill(buf + bandBottom * buf_full + left, right - left, bottom - bandBottom, buf_full, 0);
+    }
+    if (bandBottom > bandTop) {
+        int innerLeft = std::min(std::max(edge.left, left), right);
+        int innerRight = std::max(std::min(edge.right, right), innerLeft);
+        if (innerLeft > left) {
+            buf_fill(buf + bandTop * buf_full + left, innerLeft - left, bandBottom - bandTop, buf_full, 0);
+        }
+        if (right > innerRight) {
+            buf_fill(buf + bandTop * buf_full + innerRight, right - innerRight, bandBottom - bandTop, buf_full, 0);
+        }
+    }
+}
+
 // 0x49DEDC
 int tile_set_center(int tile, int flags)
 {
@@ -593,6 +914,12 @@ int tile_set_center(int tile, int flags)
         square_offx -= 16;
     }
 
+    // Realtime build: keep the view inside the HRP map edge (tile_set_center_offset clamps itself,
+    // after its pixel shift).
+    if (!tile_edge_clamp_deferred) {
+        tile_edge_clamp_view();
+    }
+
     tile_center_tile = tile;
 
     // CE: Updates bounds screen coordinates.
@@ -618,7 +945,9 @@ int tile_set_center_offset(int tile, int flags, int offsetX, int offsetY)
 {
     // Do the centering without refreshing yet -- we refresh once below, after
     // the pixel shift, so a transition frame costs a single redraw.
+    tile_edge_clamp_deferred = true;
     int rc = tile_set_center(tile, flags & ~TILE_SET_CENTER_REFRESH_WINDOW);
+    tile_edge_clamp_deferred = false;
     if (rc != 0) {
         return rc;
     }
@@ -627,6 +956,10 @@ int tile_set_center_offset(int tile, int flags, int offsetX, int offsetY)
     tile_offy += offsetY;
     square_offx += offsetX;
     square_offy += offsetY;
+
+    // The map edge clamps the FINAL view, shift included -- clamping before the shift would let the
+    // shift push the view back out (and a clamp of a clamp is not smooth).
+    tile_edge_clamp_view();
 
     // Bounds were computed from the unshifted anchors inside tile_set_center;
     // recompute so scroll bounds track the shifted view.
@@ -637,6 +970,41 @@ int tile_set_center_offset(int tile, int flags, int offsetX, int offsetY)
     }
 
     return 0;
+}
+
+// A snapshot of the view (centre + both anchor pairs) for map_scroll: a scroll the map edge stopped
+// must leave the view exactly as it was, follow-camera pixel shift included.
+static int tile_view_saved[9];
+
+void tile_view_save()
+{
+    int* s = tile_view_saved;
+    s[0] = tile_center_tile;
+    s[1] = tile_x;
+    s[2] = tile_y;
+    s[3] = tile_offx;
+    s[4] = tile_offy;
+    s[5] = square_x;
+    s[6] = square_y;
+    s[7] = square_offx;
+    s[8] = square_offy;
+}
+
+void tile_view_restore()
+{
+    const int* s = tile_view_saved;
+    tile_center_tile = s[0];
+    tile_x = s[1];
+    tile_y = s[2];
+    tile_offx = s[3];
+    tile_offy = s[4];
+    square_x = s[5];
+    square_y = s[6];
+    square_offx = s[7];
+    square_offy = s[8];
+
+    // CE: the bounds follow the view.
+    tile_update_bounds_rect();
 }
 
 // Debug overlay: radius (in hex tiles) of a red ring drawn around obj_dude, or 0 for
@@ -787,6 +1155,7 @@ static void refresh_game(Rect* rect, int elevation)
     square_render_roof(&rectToUpdate, elevation);
     bounds_render(&rectToUpdate, elevation);
     obj_render_post_roof(&rectToUpdate, elevation);
+    tile_edge_clip(&rectToUpdate);
     tile_render_debug_ring(&rectToUpdate, elevation);
     if (tile_overlay != NULL) {
         tile_overlay(&rectToUpdate, elevation);

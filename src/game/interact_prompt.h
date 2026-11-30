@@ -2,6 +2,7 @@
 #define FALLOUT_GAME_INTERACT_PROMPT_H_
 
 #include "game/object_types.h"
+#include "plib/gnw/rect.h"
 
 namespace fallout {
 
@@ -82,6 +83,24 @@ void interact_prompt_notify_object_freed(Object* obj);
 // MODS "Name the action" (cfg prompt_action_word): the word for what A does beside the floating icon. Live.
 bool interact_prompt_get_action_word();
 void interact_prompt_set_action_word(bool on);
+
+// The prompt as one picture, for a view that draws the map itself (fp_view's F8): the icon, its arrows,
+// the A badge and the word, laid out round the icon as the 2D windows lie, on index 0 = transparent.
+struct IpOverlay {
+    Object* target; // what it points at
+    int w; // the picture's size in buf
+    int h;
+    int iconX; // where the icon's top-left lies in it
+    int iconY;
+    int iconW;
+    int iconH;
+    bool word; // the word is in it (wordLeft puts it on the other side)
+    Rect bound; // the target's obj_bound on the 2D screen
+};
+
+// Draws it into buf (pitch bytes a row, at most maxW x maxH); false when the 2D shows no prompt now or
+// it does not fit. wordLeft: the word left of the icon (the 2D's rule when the right has no room).
+bool interact_prompt_compose(unsigned char* buf, int pitch, int maxW, int maxH, bool wordLeft, IpOverlay* out);
 
 } // namespace fallout
 

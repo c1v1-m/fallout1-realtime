@@ -21,6 +21,11 @@ void text_object_render(Rect* rect);
 int text_object_count();
 void text_object_remove(Object* object);
 
+// One floating line as text_object_render draws it, for a view that draws the map itself (F8): its
+// picture (index 0 transparent), the hex it was said on and its offset from that hex's top-left on
+// the screen; unbounded = no speaker (it stands where the screen had it). -1 past the last one.
+int text_object_get(int index, const unsigned char** data, int* width, int* height, int* tile, int* sx, int* sy, bool* unbounded);
+
 } // namespace fallout
 
 #endif /* FALLOUT_GAME_TEXTOBJ_H_ */

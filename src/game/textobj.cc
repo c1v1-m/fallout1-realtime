@@ -357,6 +357,25 @@ int text_object_count()
     return text_object_index;
 }
 
+// CE: the F8 view paints the map over the frame text_object_render drew these into, so it draws them
+// again where its own picture shows the hex. The owner is never handed out: the line stays on the hex
+// it was said on (as here), and the speaker may be gone by now.
+int text_object_get(int index, const unsigned char** data, int* width, int* height, int* tile, int* sx, int* sy, bool* unbounded)
+{
+    if (!text_object_initialized || index < 0 || index >= text_object_index) {
+        return -1;
+    }
+    TextObject* textObject = text_object_list[index];
+    *data = textObject->data;
+    *width = textObject->width;
+    *height = textObject->height;
+    *tile = textObject->tile;
+    *sx = textObject->sx;
+    *sy = textObject->sy;
+    *unbounded = (textObject->flags & TEXT_OBJECT_UNBOUNDED) != 0;
+    return 0;
+}
+
 // 0x49D440
 static void text_object_bk()
 {

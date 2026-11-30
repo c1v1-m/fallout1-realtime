@@ -1,0 +1,32 @@
+# The harness's own double free (2026-10-28, found by ASan in fallout2-ce): at_give left a given item in
+# the map's object list as well as in the inventory, so the next map change freed it twice, once with its
+# owner's inventory and once from the list -- exit 0xC0000374 (heap corruption) on this elevator ride with
+# the old exe. mb-elev-down plus items for the dude and a neutral raider wielding a pistol.
+name mb-elev-wield
+map MBSTRG12.MAP
+mapscript on
+seed 1
+duration 20
+cleararea 10
+dude tile 14721 rot 0
+dude hp 3000
+dude armor 2
+dude wield 8
+dude item 29 6
+dude item 40 3
+spawn 16777291 17721 rot 5 wield 8 item 29 4 team 50
+
+axis 2000 LX 25600
+axis 2000 LY -19200
+axis 2600 LX 0
+axis 2600 LY 0
+note 5000 the panel should be up
+tap 6000 DOWN
+tap 6800 DOWN
+tap 7600 A 200
+note 13000 vats?
+
+expect \[FLOW/autotest\] modal win=
+expect \[FLOW/elev-closed\]
+expect \[FLOW/map-load-stage\] done name=MBVATS12
+expect-not autotest\] end why=crash

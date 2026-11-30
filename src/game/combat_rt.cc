@@ -17135,8 +17135,10 @@ void combat_rt_poll_gamepad()
     }
 
     if (rt_lock_target != NULL) {
-        float rx = rt_gamepad != NULL ? SDL_GameControllerGetAxis(rt_gamepad, SDL_CONTROLLER_AXIS_RIGHTX) / RT_GAMEPAD_AXIS_MAX : 0.0f;
-        float ry = rt_gamepad != NULL ? SDL_GameControllerGetAxis(rt_gamepad, SDL_CONTROLLER_AXIS_RIGHTY) / RT_GAMEPAD_AXIS_MAX : 0.0f;
+        // through his eyes the right stick looks about (fp_view_steer): it steps no lock there
+        bool eyeStick = fp_view_owns_right_stick();
+        float rx = rt_gamepad != NULL && !eyeStick ? SDL_GameControllerGetAxis(rt_gamepad, SDL_CONTROLLER_AXIS_RIGHTX) / RT_GAMEPAD_AXIS_MAX : 0.0f;
+        float ry = rt_gamepad != NULL && !eyeStick ? SDL_GameControllerGetAxis(rt_gamepad, SDL_CONTROLLER_AXIS_RIGHTY) / RT_GAMEPAD_AXIS_MAX : 0.0f;
         float rmag = sqrtf(rx * rx + ry * ry);
         // CONTINUOUS aiming -- no arm/re-centre ratchet. Sweep the stick and the lock sweeps with
         // it, matching the interact picker exactly so both selections feel like one gesture.
@@ -17913,6 +17915,14 @@ float combat_rt_get_cam_smooth()
     return rt_cam_smooth_k;
 }
 
+// The scream's shake as rt_follow_cam adds it this frame, for the 3D view's camera, which does not
+// ride the 2D one.
+void combat_rt_cam_shake(float* x, float* y)
+{
+    *x = rt_psy_shake_x;
+    *y = rt_psy_shake_y;
+}
+
 // How long a light stagger holds a body (RT_FLINCH_MAX_SECONDS), for compute_tpf, which fits the
 // whole hit animation inside it.
 float combat_rt_flinch_seconds()
@@ -18310,8 +18320,10 @@ static void rt_tracers_fly_on(int serial)
     }
 }
 
-// The streak's two ends on screen now; false when it is not in the air (not fired yet, or gone).
-static bool rt_tracer_segment(RtTracer* tr, int* x0, int* y0, int* x1, int* y1, bool* gone)
+// How far along its line the streak's tail and head are now, as fractions of the way from the gun to the
+// far end; false when it is not in the air (not fired yet, or gone). One sum for the 2D overlay and for F8
+// (combat_rt_tracer_views), so both fly at his speed and length.
+static bool rt_tracer_span(const RtTracer* tr, float* t, float* h, bool* gone)
 {
     *gone = false;
     float travelled = (rt_clock - tr->t0) * tr->speed;
@@ -18328,6 +18340,19 @@ static bool rt_tracer_segment(RtTracer* tr, int* x0, int* y0, int* x1, int* y1, 
     if (tail < 0.0f) {
         tail = 0.0f;
     }
+    *h = head / tr->dist;
+    *t = tail / tr->dist;
+    return true;
+}
+
+// The streak's two ends on screen now; false when it is not in the air (not fired yet, or gone).
+static bool rt_tracer_segment(RtTracer* tr, int* x0, int* y0, int* x1, int* y1, bool* gone)
+{
+    float h;
+    float t;
+    if (!rt_tracer_span(tr, &t, &h, gone)) {
+        return false;
+    }
     int ax, ay, bx, by;
     if (tile_coord(tr->fromTile, &ax, &ay, tr->elevation) == -1 || tile_coord(tr->toTile, &bx, &by, tr->elevation) == -1) {
         *gone = true;
@@ -18337,8 +18362,6 @@ static bool rt_tracer_segment(RtTracer* tr, int* x0, int* y0, int* x1, int* y1, 
     ay += 8 + tr->fromOffY;
     bx += 16 + tr->toOffX + tr->jitterX;
     by += 8 + tr->toOffY + tr->jitterY;
-    float h = head / tr->dist;
-    float t = tail / tr->dist;
     *x0 = ax + (int)((bx - ax) * t);
     *y0 = ay + (int)((by - ay) * t);
     *x1 = ax + (int)((bx - ax) * h);
@@ -18536,6 +18559,61 @@ static void rt_world_overlay(Rect* rect, int elevation)
 {
     rt_blast_rings_render(rect, elevation);
     rt_tracers_render(rect, elevation);
+}
+
+// F8 paints the map rows over the 2D frame, overlay and all, so it draws these two again from what
+// rt_world_overlay paints (fp_view.cc). Read-only: the same tracers, the same moment, the same colours.
+int combat_rt_tracer_views(CombatRtTracerView* out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < RT_MAX_TRACERS && n < max; i++) {
+        RtTracer* tr = &rt_tracers[i];
+        float t;
+        float h;
+        bool gone;
+        if (!tr->used || !rt_tracer_span(tr, &t, &h, &gone) || tr->fromTile < 0 || tr->fromTile >= HEX_GRID_SIZE
+            || tr->toTile < 0 || tr->toTile >= HEX_GRID_SIZE) {
+            continue;
+        }
+        CombatRtTracerView* v = &out[n++];
+        v->elevation = tr->elevation;
+        v->fromTile = tr->fromTile;
+        v->toTile = tr->toTile;
+        v->fromOffX = tr->fromOffX;
+        v->fromOffY = tr->fromOffY;
+        v->toOffX = tr->toOffX + tr->jitterX;
+        v->toOffY = tr->toOffY + tr->jitterY;
+        v->tail = t;
+        v->head = h;
+        v->thick = tr->thick;
+        v->pellet = tr->length <= 0.0f;
+        v->color = colorTable[tr->rgb];
+        v->underline = rt_tracer_underline
+            ? colorTable[(((tr->rgb >> 10) & 31) * 2 / 3 << 10) | (((tr->rgb >> 5) & 31) * 2 / 3 << 5) | ((tr->rgb & 31) * 2 / 3)]
+            : -1;
+        v->shadow = tr->length <= 0.0f && tr->thick == 1 ? colorTable[RT_RGB(4, 3, 2)] : -1;
+    }
+    return n;
+}
+
+static_assert(COMBAT_RT_RING_VIEW_DOTS >= RT_BLAST_RING_DOTS, "a ring view holds every dot of a ring");
+
+int combat_rt_blast_ring_views(CombatRtBlastRingView* out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < rt_blast_ring_count && n < max; i++) {
+        RtBlastRing* ring = &rt_blast_rings[i];
+        if (ring->dotCount == 0 || ring->tile < 0 || ring->tile >= HEX_GRID_SIZE) {
+            continue;
+        }
+        CombatRtBlastRingView* v = &out[n++];
+        v->tile = ring->tile;
+        v->elevation = ring->elevation;
+        v->color = colorTable[RT_RGB(31, 0, 0)];
+        v->dotCount = ring->dotCount;
+        memcpy(v->dots, ring->dots, sizeof(int) * 2 * ring->dotCount);
+    }
+    return n;
 }
 
 // Where the held quick throw would go off, and how far: the target's tile while it is within the throw's

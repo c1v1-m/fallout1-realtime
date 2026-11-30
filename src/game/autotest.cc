@@ -991,6 +991,10 @@ static Object* at_give(Object* owner, int pid, int qty)
         trace_event(TRACE_WARN, "autotest", "cannot give pid=%d to %d", pid, owner->pid);
         return NULL;
     }
+    // obj_pid_new also links the item into the map's object list; an inventory item must not stay
+    // there (vanilla add_obj_to_inven disconnects it too) -- else the next map change frees it twice,
+    // once with its owner's inventory and once from the list (heap corruption, 0xC0000374).
+    obj_disconnect(item, NULL);
     return item;
 }
 

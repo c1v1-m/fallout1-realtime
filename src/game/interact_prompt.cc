@@ -3,6 +3,8 @@
 #include <math.h>
 #include <string.h>
 
+#include <algorithm>
+
 #include "game/actions.h"
 #include "game/anim.h"
 #include "game/art.h"
@@ -2142,6 +2144,124 @@ void interact_prompt_set_action_word(bool on)
 {
     ip_load_config();
     ip_word_on = on;
+}
+
+// THE PROMPT FOR A VIEW THAT DRAWS THE MAP ITSELF (F8, his "Všech pět", 2026-11-15). F8 paints the map
+// rows over the 2D frame, windows and all, so the prompt has to be handed over as one picture. Drawn
+// again here, not copied out of the windows: only the icon's window is transparent; the arrows', the
+// badge's and the word's hold the 2D world under them (ip_place_arrow, ip_copy_under), which would come
+// along as squares of 2D ground. The same pieces at the same offsets from the icon as ip_show_overlay
+// lays them; whether the arrows and the badge show is the 2D's rule, not where its windows ended up
+// (the view placing this keeps the whole of it inside the picture).
+bool interact_prompt_compose(unsigned char* buf, int pitch, int maxW, int maxH, bool wordLeft, IpOverlay* out)
+{
+    if (ip_win == -1 || ip_target == NULL || ip_hand_w <= 0 || ip_hand_h <= 0 || buf == NULL || out == NULL) {
+        return false;
+    }
+    const unsigned char* icon = win_get_buf(ip_win); // the icon alone, on 0 (ip_draw_icon)
+    if (icon == NULL) {
+        return false;
+    }
+    int iw = ip_hand_w;
+    int ih = ip_hand_h;
+    bool arrows = ip_actions_count > 1;
+    bool badge = gamepad_ui_get_controller() != NULL;
+    const char* word = ip_word_on ? ip_action_word(ip_target, ip_chosen_kind()) : NULL;
+
+    int oldFont = text_curr();
+    text_font(101);
+    int ww = word != NULL ? text_width(word) + 1 : 0; // + the shadow's column, as ip_place_word
+    int wh = word != NULL ? text_height() + 1 : 0;
+
+    // each piece's place with the icon's top-left at 0,0, and the box round them all
+    int ax = iw / 2 - IP_ARROW_W / 2;
+    int upY = -IP_ARROW_H - 1;
+    int downY = ih + 1;
+    int bx = iw - IP_BADGE_IN;
+    int by = ih - IP_BADGE_IN;
+    int wx = wordLeft ? -IP_WORD_GAP - ww : iw + IP_WORD_GAP;
+    int wy = (ih - (wh - 1)) / 2;
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = iw;
+    int y1 = ih;
+    if (arrows) {
+        x0 = std::min(x0, ax);
+        x1 = std::max(x1, ax + IP_ARROW_W);
+        y0 = std::min(y0, upY);
+        y1 = std::max(y1, downY + IP_ARROW_H);
+    }
+    if (badge) {
+        x1 = std::max(x1, bx + IP_BADGE_D);
+        y1 = std::max(y1, by + IP_BADGE_D);
+    }
+    if (word != NULL) {
+        x0 = std::min(x0, wx);
+        x1 = std::max(x1, wx + ww);
+        y0 = std::min(y0, wy);
+        y1 = std::max(y1, wy + wh);
+    }
+    int w = x1 - x0;
+    int h = y1 - y0;
+    if (w > maxW || h > maxH || w > pitch) {
+        text_font(oldFont);
+        return false;
+    }
+    for (int row = 0; row < h; row++) {
+        memset(buf + row * pitch, 0, w);
+    }
+    int ox = -x0; // the icon's top-left in buf
+    int oy = -y0;
+
+    for (int row = 0; row < ih; row++) {
+        for (int col = 0; col < iw; col++) {
+            unsigned char p = icon[row * iw + col];
+            if (p != 0) {
+                buf[(oy + row) * pitch + ox + col] = p;
+            }
+        }
+    }
+    if (arrows) {
+        for (int up = 0; up < 2; up++) {
+            unsigned char arrow[IP_ARROW_W * IP_ARROW_H];
+            memset(arrow, 0, sizeof(arrow));
+            ip_draw_arrow(arrow, IP_ARROW_W, IP_ARROW_H, IP_ARROW_W / 2, up ? 1 : IP_ARROW_H - 2, up ? 1 : -1);
+            int top = oy + (up ? upY : downY);
+            for (int row = 0; row < IP_ARROW_H; row++) {
+                for (int col = 0; col < IP_ARROW_W; col++) {
+                    if (arrow[row * IP_ARROW_W + col] != 0) {
+                        buf[(top + row) * pitch + ox + ax + col] = arrow[row * IP_ARROW_W + col];
+                    }
+                }
+            }
+        }
+    }
+    if (badge) {
+        // the disc and its letter only: outside the disc stays what lies under it, here nothing
+        intface_pad_face(buf + (oy + by) * pitch + ox + bx, pitch, IP_BADGE_D, IP_BADGE_D, IP_BADGE_D / 2, IP_BADGE_D / 2, 'A');
+    }
+    if (word != NULL) {
+        // FONT_SHADOW draws its shadow in index 0, which is nothing here: drawn by hand in the arrows' dark rim
+        unsigned char* at = buf + (oy + wy) * pitch + ox + wx;
+        int rim = colorTable[(2 << 10) | (2 << 5) | 1];
+        if (rim == 0) {
+            rim = colorTable[(2 << 10) | (2 << 5) | 2];
+        }
+        text_to_buf(at + pitch + 1, word, ww - 1, pitch, rim);
+        text_to_buf(at, word, ww, pitch, colorTable[(23 << 10) | (19 << 5) | 5]);
+    }
+    text_font(oldFont);
+
+    out->target = ip_target;
+    out->w = w;
+    out->h = h;
+    out->iconX = ox;
+    out->iconY = oy;
+    out->iconW = iw;
+    out->iconH = ih;
+    out->word = word != NULL;
+    obj_bound(ip_target, &(out->bound));
+    return true;
 }
 
 } // namespace fallout

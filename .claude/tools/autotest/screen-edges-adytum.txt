@@ -1,0 +1,21 @@
+# Map edges (2026-10-28, ported from fallout2-ce, "vidím za mapu"): the HRP's maps\LAADYTUM.edg splits
+# the Adytum's elevation 1 into three areas; the middle one is 672x376 px -- narrower and lower than our
+# 853 px view, so the view is centred on it and the strips around it are black. Walks to its left end and
+# its right end; the camera must not follow past it. The old exe (no edges) follows the dude into the
+# black. Screenshots: build/Release/screenshots/scr*.bmp (the test folder needs Steam's
+# DATA\MAPS\*.edg in data\MAPS).
+name screen-edges-adytum
+map LAADYTUM.MAP
+seed 1
+duration 16
+
+dude elevation 1
+dude tile 16308 rot 2
+
+shot 1500
+walkto 2000 15315
+shot 6500
+walkto 7000 16699
+shot 12500
+
+expect map-edges\] map=LAADYTUM ver=1 ok=1 rects=1/3/0
