@@ -1,0 +1,63 @@
+# TURN-BASED: ONE RT PRESS IS ONE ATTACK, HOWEVER LONG IT IS HELD (MODS "Combat" Turn-based, D6, 2026-11-26). The
+# original turns the bar off for every enemy turn and for each of the dude's own swings and steps; a held RT used to
+# become the left mouse button while it was off and let go of it when the bar came back -- a vanilla click on the world:
+# a second attack under the lock, a walk to the hidden pointer without it, a press from an enemy's turn acted on at the
+# start of his. A knife raider spawned hostile two rows south opens an original fight; PE 1 keeps him first. The dude:
+# AG 10 = 10 AP, a 10mm pistol at 5 AP, so a second shot would be affordable.
+#   turn 1: LT held (the lock), RT held 2.5 s -- longer than the shot -- one shot, 5 AP left; Hold Right ends the turn
+#   the raider's turn: RT goes down, and comes up 0.4 s into his second turn: nothing, then or later
+#   turn 2: no lock, RT held 2.5 s: one shot at the raider in front (the no-lock pick), not a single step
+name tb-pad-rt-hold
+map DESERT1.MAP
+seed 1
+duration 60
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 10
+dude stat PE 1
+dude hp 300
+dude skill small_guns 150
+dude wield 8
+dude item 29 24
+
+spawn 16777291 20500 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 turn-1-lock-long-rt
+axis +200 LT 32767
+axis +600 RT 32767
+axis +2500 RT -32768
+wait +100 ready 8000
+axis +300 LT -32768
+note +200 turn-1-end
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+note +300 rt-down-on-enemy-turn
+axis +200 RT 32767
+wait +0 turn 30000
+note +400 rt-up-on-his-turn
+axis +0 RT -32768
+note +800 turn-2-no-lock-long-rt
+axis +300 RT 32767
+axis +2500 RT -32768
+wait +100 ready 8000
+note +500 turn-2-end
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+note +1000 end
+
+expect autotest\] start .*combat=tb
+expect \[COMBAT/tb-turn\] round=1 who=DUDE .*ap=10
+expect \[INPUT/tb-pad\] RT -> attack target=\d+ pid=16777291 ok=1 why=lock ap=10
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=5
+expect \[COMBAT/tb-turn\] round=2 who=DUDE .*ap=10
+expect \[INPUT/tb-pad\] RT -> attack target=\d+ pid=16777291 ok=1 why=pick ap=10
+# two presses on his turns, two shots: none from the long hold, none from the enemy's turn, no walk
+expect-count 2 \[INPUT/tb-pad\] RT -> attack
+expect-count 2 \[COMBAT/tb-attack\] who=DUDE .*ap=5 left=5
+expect-count 0 \[ACTION/tb-step\]
+expect-not You need 5 action points
+expect-not WARN/autotest\] wait-timeout
+expect-not \[COMBAT/attack\]

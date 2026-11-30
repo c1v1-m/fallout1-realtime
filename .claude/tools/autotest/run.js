@@ -1,22 +1,28 @@
 // Runs one or more self-played scenarios and reports on each (game/autotest.cc + trace/airep.js).
 //
-//   node run.js <scenario.txt> [runs] [--visible] [--exe <path>] [--show <regex>]
+//   node run.js <scenario.txt> [runs] [--visible] [--exe <path>] [--show <regex>] [--cfg <key>=<value>]...
 //
 // Plays the dev build (build/Release/fallout-ce.exe) in a hidden window from build/Release, waits
 // for it to quit, picks up the trace it wrote and prints the AI report. With runs > 1 the same
 // scenario is played that many times (seed + i) and a summary line per run closes the output.
 // The traces stay in build/Release/autotest_traces/<scenario>_<n>.log.
 //
-// A SCREEN scenario (one with pad / tap / axis / open / note timeline lines) has no fight to report:
-// it prints the timeline and what the screens traced instead (FLOW/autotest, INPUT/ce-*, btn, key,
-// inject, WARN, ERR -- plus --show <regex>). Any scenario can carry checks, read here and ignored by
-// the game:
+// A SCREEN scenario (one with any timeline line: pad / tap / axis / open / note / key / screen / wait ...) has no
+// fight to report: it prints the timeline and what the screens traced instead (FLOW/autotest, INPUT/ce-*, btn, key,
+// inject, the Turn-based tb-* lines, WARN, ERR -- plus --show <regex>). `wait <ms> turn|ready|enemy|combat|peace
+// [timeout]` holds the timeline until the game is there (a Turn-based fight's turns); a timeout is a SCENARIO
+// PROBLEM. Any scenario can carry checks, read here and ignored by the game:
 //
 //   expect <regex>                 some trace line matches
 //   expect-not <regex>             no trace line matches
 //   expect-count [>=|<=]<n> <regex>   that many lines match (exactly n without a sign)
 //
 // A failed check makes the exit code 1.
+//
+// `cfg <key> <value>` lines in the scenario, and `--cfg <key>=<value>` here (any number, after the scenario's
+// own, so they win), are a [preferences] value for that run only: the game takes them from its command line
+// as [preferences]key=value (gconfig_init) and never writes them to fallout.cfg. `--cfg realtime_combat=0`
+// replays any scenario in Turn-based (MODS "Combat").
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -45,7 +51,20 @@ const duration = durMatch ? Number(durMatch[1]) : 60;
 const seedMatch = /^seed\s+(\d+)/m.exec(scenText);
 const baseSeed = seedMatch ? Number(seedMatch[1]) : 1;
 const name = path.basename(scenPath, path.extname(scenPath));
-const screen = /^\s*(pad|tap|axis|open|note)\s/m.test(scenText);
+// Every timeline step makes a screen run (autotest.cc at_parse_step), not only the pad's.
+const screen = /^\s*(pad|tap|axis|open|note|key|screen|shot|mouse|walkto|talk|wait)\s/m.test(scenText);
+
+// The run's [preferences] overrides: the scenario's `cfg` lines, then --cfg key=value.
+const cfgArgs = [];
+for (const raw of scenText.split(/\r?\n/)) {
+    const m = /^\s*cfg\s+(\S+)\s+(\S+)/.exec(raw.replace(/#.*$/, ''));
+    if (m) cfgArgs.push(`[preferences]${m[1]}=${m[2]}`);
+}
+for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--cfg' && i + 1 < args.length && /^[^=\s]+=\S*$/.test(args[i + 1])) {
+        cfgArgs.push(`[preferences]${args[i + 1]}`);
+    }
+}
 
 // The checks. `#` starts a comment, as in the game's own parser.
 const expects = [];
@@ -65,8 +84,8 @@ for (const raw of scenText.split(/\r?\n/)) {
     }
 }
 
-// What a screen run prints of its trace.
-const DIGEST = /\[(FLOW\/autotest|INPUT\/ce-|INPUT\/btn\]|INPUT\/key\]|INPUT\/inject\]|WARN\/|ERR\/)/;
+// What a screen run prints of its trace (Turn-based's own lines too: COMBAT/tb-*, STATE/tb-ap, the mode).
+const DIGEST = /\[(FLOW\/autotest|INPUT\/ce-|INPUT\/btn\]|INPUT\/key\]|INPUT\/inject\]|INPUT\/tb-|COMBAT\/tb-|STATE\/tb-|ACTION\/tb-|FLOW\/combat-mode|WARN\/|ERR\/)/;
 
 function checkExpects(lines) {
     let passed = 0;
@@ -100,6 +119,7 @@ for (let i = 0; i < runs; i++) {
     const t0 = Date.now();
     const exeArgs = ['--autotest', runScen];
     if (visible) exeArgs.push('--autotest-visible');
+    exeArgs.push(...cfgArgs);
     const r = spawnSync(exe, exeArgs, { cwd, timeout: (duration + 90) * 1000, stdio: 'ignore' });
     const secs = ((Date.now() - t0) / 1000).toFixed(0);
     const fresh = [...traces()].filter(f => !before.has(f)).sort();
@@ -114,7 +134,8 @@ for (let i = 0; i < runs; i++) {
     const lines = text.split(/\r?\n/);
     const end = /\[FLOW\/autotest\] end why=(\S+) elapsed=([\d.]+) dudeHp=(-?\d+)/.exec(text);
     const started = /\[FLOW\/autotest\] start/.test(text);
-    console.log(`\n######## run ${i + 1}/${runs}  ${name}  exit=${r.status}  ${secs} s wall  ${started ? '' : 'NEVER STARTED  '}${end ? `end=${end[1]} after ${end[2]} s, dude HP ${end[3]}` : 'NO END LINE'}`);
+    const mode = /\[FLOW\/autotest\] start .*combat=(\w+)/.exec(text);
+    console.log(`\n######## run ${i + 1}/${runs}  ${name}  exit=${r.status}  ${secs} s wall  ${started ? '' : 'NEVER STARTED  '}${end ? `end=${end[1]} after ${end[2]} s, dude HP ${end[3]}` : 'NO END LINE'}${mode ? `  combat=${mode[1]}` : ''}${cfgArgs.length ? `  ${cfgArgs.join(' ')}` : ''}`);
     for (const w of lines.filter(l => /\[(WARN|ERR)\/autotest\]/.test(l))) console.log('   SCENARIO PROBLEM: ' + w.replace(/^\d+ /, ''));
 
     if (screen) {

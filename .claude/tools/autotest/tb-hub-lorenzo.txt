@@ -1,0 +1,36 @@
+# hub-lorenzo in TURN-BASED (MODS "Combat", 2026-11-25): no harness help -- Lorenzo's own script calls attack() after
+# "Okay boys" (op_attack outside a fight -> scripts_request_combat -> scripts_check_state -> combat()), and that opens
+# an ORIGINAL fight, his turn first. Vanilla's AI keeps the knife the map put in his hand and stabs (the realtime
+# pick by skill, which draws his 10mm SMG, is realtime's only): weapon=4, not 9. Then it is the dude's turn, 7 AP.
+# `screen` = the presented frame: 1 the dude's turn after Lorenzo's stabs (curtains open, 7 green bulbs).
+name tb-hub-lorenzo
+map HUBDWNTN.MAP
+mapscript on
+seed 1
+duration 18
+cfg realtime_combat 0
+mapvar 11 1
+mapvar 44 1
+dude tile 23509 rot 0
+dude hp 400
+
+talk 2500 16777336
+note 7000 second time
+talk 8000 16777336
+screen 15000
+note 17000 end
+
+expect autotest\] start .*combat=tb
+expect float\] prog=scripts.lorenzo.int .*Okay boys
+expect \[FLOW/script-attack\] prog=scripts.lorenzo.int .*target=18000 .*combat=0
+expect \[COMBAT/tb-begin\] resume=0 atk=\d+ atkPid=16777336 def=18000 .*first=16777336
+expect \[COMBAT/tb-turn\] round=1 who=NPC .*pid=16777336
+expect \[COMBAT/tb-attack\] who=NPC .*pid=16777336 ->id=18000 .*weapon=4 .*rc=0
+expect-not \[COMBAT/tb-attack\] who=NPC .*pid=16777336 .*weapon=9
+expect \[COMBAT/tb-turn\] round=1 who=DUDE .*ap=7
+expect \[STATE/tb-ap\] ap=7 free=0 turn=DUDE
+expect-count 1 autotest\] screen t=
+# nothing of the realtime fight runs
+expect-not \[FLOW/combat-enter\]
+expect-not draw-weapon\]
+expect-not COMBAT/bullet\]

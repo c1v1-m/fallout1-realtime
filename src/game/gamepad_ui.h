@@ -157,6 +157,16 @@ bool gamepad_ui_quick_throw_held();
 
 // The object the pad has the armed use-on / skill crosshair glued on, or NULL to let the pixel under
 // the pointer decide (gmouse reads it on the click). See gpui_tpick_stick.
+// MODS "Combat" Turn-based: the pad inside the original's fight, which blocks in combat() so gamepad_ui_tick
+// does not run. combat.cc calls these: _turn_begin / _turn_tick / _turn_end around and inside the dude's input
+// loop (combat_input), _wait_tick in combat_turn_run (enemy turns, his own last steps: the camera only), and
+// combat_rt_tb_fight_begin calls _fight_begin (nothing the hook queued for the main loop survives into it).
+void gamepad_ui_tb_fight_begin();
+void gamepad_ui_tb_turn_begin();
+void gamepad_ui_tb_turn_tick();
+void gamepad_ui_tb_turn_end();
+void gamepad_ui_tb_wait_tick();
+
 struct Object;
 Object* gamepad_ui_targeting_pick();
 

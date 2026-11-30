@@ -653,16 +653,22 @@ int game_handle_input(int eventCode, bool isInCombatMode)
         break;
     case KEY_UPPERCASE_A:
     case KEY_LOWERCASE_A:
-        // Realtime combat (combat_rt) replaces the turn-based combat() trigger.
-        // 'A' is now consumed by combat_rt_handle_input() for movement before it
-        // reaches here; the old "enter combat mode" call is intentionally gone.
+        // Realtime combat (combat_rt) has no "enter combat mode": a fight starts when someone attacks.
+        // Turn-based (MODS "Combat") is the original's, and so is its A: open a fight on your own, you
+        // first.
+        if (combat_rt_turn_based() && intface_is_enabled() && !isInCombatMode) {
+            combat(NULL);
+        }
         break;
     case KEY_RETURN:
         // END COMBAT, on vanilla's own key. In the turn-based game this reached
         // combat_end() through combat_input(); that path is dormant under realtime, so
         // route it to combat_rt, which applies the identical "does every enemy want to
         // stop?" test and prints the same refusal message when one does not.
-        combat_rt_end_combat();
+        // (Turn-based: combat_input takes Enter itself in a fight, and out of one it does nothing.)
+        if (combat_rt_enabled()) {
+            combat_rt_end_combat();
+        }
         break;
     case KEY_UPPERCASE_N:
     case KEY_LOWERCASE_N:

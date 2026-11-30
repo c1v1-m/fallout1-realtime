@@ -373,10 +373,58 @@ bool combat_rt_player_attack(Object* target);
 // plus invariant health-check TRACE_WARNs. Registered with trace_set_snapshot_fn.
 void combat_rt_trace_snapshot();
 
-// True once combat_rt owns combat (between combat_rt_init and combat_rt_exit).
-// The turn-based combat() scheduler checks this and refuses to activate while
-// it is set, so the old combat mode can never take over.
+// True while combat_rt owns the FIGHTS: the module is up (combat_rt_init .. combat_rt_exit) AND the
+// MODS row "Combat" is Realtime. The turn-based combat() scheduler checks this and refuses to activate
+// while it is set, so the old combat mode can never take over -- and every fallback to the original
+// code keys off it, so in Turn-based they all take the original path.
 bool combat_rt_enabled();
+
+// True while the fork's WORLD layer is up (combat_rt_init .. combat_rt_exit), whichever combat mode is
+// in force: stick walking, the follow camera, walk smoothing, travel speed, the free-move rest spot, the
+// quick-slot art, the non-blocking HP roll and swap. A site that asks "is this build's world on?" asks
+// this; a site that asks "does realtime run the fight?" asks combat_rt_enabled().
+bool combat_rt_module_active();
+
+// True while the module is up and the fights are the ORIGINAL turn-based ones (MODS "Combat" Turn-based).
+bool combat_rt_turn_based();
+
+// A Turn-based fight is on right now (combat_rt_turn_based() and isInCombat()): vanilla's combat() owns
+// the dude, and its blocking loops (combat_input on his turn, combat_turn_run otherwise) are all that
+// runs -- the main loop, and with it combat_rt_update and gamepad_ui_tick, is frozen until it ends.
+bool combat_rt_tb_fight();
+
+// MODS "Combat": cfg [preferences] realtime_combat, 1 Realtime (the default), 0 Turn-based. The row
+// sets the PENDING value (and the cfg); it takes effect at the next load or new game
+// (combat_rt_apply_combat_mode), never in the middle of a session or a fight.
+int combat_rt_get_realtime_pending();
+void combat_rt_set_realtime_pending(int realtime);
+
+// Puts the pending combat mode in force. combat_rt_reset (every load, through game_reset) calls it, and
+// main_load_new does for a New Game, which does not pass through game_reset after the menu. `why` is
+// for the trace.
+void combat_rt_apply_combat_mode(const char* why);
+
+// combat_begin, Turn-based only: an original fight starts. What the world layer was doing to the dude
+// stops here (the free mover, a cut weapon swap, a queued loot walk, the HP roll only the main loop
+// ticks, a radial wheel and its pause of the engine's background processes) and he stands on his hex's
+// centre, where vanilla's hex steps start.
+void combat_rt_tb_fight_begin();
+
+// THE PAD IN A TURN-BASED FIGHT (MODS "Combat", D6). The fight blocks inside combat(), so gamepad_ui pumps
+// these from its loops: on the dude's turn (combat_input) the left stick's hex walk at the original's AP, the
+// LT lock (the realtime picker over the original's enemies), RT = combat_attack_this on the locked one (one
+// press, one attack), R3 = the original's called-shot window, and the camera; in its waits the camera only.
+void combat_rt_tb_turn_begin();
+// `ready`: his bar is on and his body free -- nothing new starts otherwise (his own walk still extends).
+void combat_rt_tb_turn_tick(bool ready);
+void combat_rt_tb_turn_end();
+void combat_rt_tb_cam_tick();
+// Between fights in Turn-based (main.cc, the main loop's top level): LT, RT and R3 -- an RT on someone opens
+// the fight the original way, which then runs inside this call.
+void combat_rt_tb_world_tick();
+// The follow camera owns the view: always in realtime and between fights; in a Turn-based fight only while
+// the pad drives (a mouse player scrolls by the edge there, as in the original). gmouse's edge scroll asks.
+bool combat_rt_follow_cam_on();
 
 // True while the player is actively feeding movement input (within a short grace
 // window of the last WASD/stick step). actions.cc uses this to suppress the dude's

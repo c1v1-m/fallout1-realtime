@@ -407,6 +407,10 @@ static void main_exit_system()
 // 0x472958
 static int main_load_new(char* mapFileName)
 {
+    // MODS "Combat" as the main menu's Preferences left it: a New Game does not pass through game_reset
+    // after the menu, where a load puts the mode in force.
+    combat_rt_apply_combat_mode("new-game");
+
     game_user_wants_to_quit = 0;
     main_show_death_scene = 0;
     obj_dude->flags &= ~OBJECT_FLAT;
@@ -665,6 +669,10 @@ static void main_game_loop()
         sectionStart = SDL_GetPerformanceCounter();
         if (!editorFrame) {
             gamepad_ui_tick();
+            // MODS "Combat" Turn-based, between fights: the pad's LT / RT / R3. HERE, at the loop's top level
+            // and after the pad's own tick, because an RT on someone opens the original's fight, which runs
+            // whole inside this call -- nothing of a half-done tick may straddle it.
+            combat_rt_tb_world_tick();
         }
         main_ms_ui = main_ms_since(sectionStart);
 

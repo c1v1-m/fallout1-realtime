@@ -2294,7 +2294,8 @@ int item_d_take_drug(Object* critter, Object* item)
     int hpBefore = critter->data.critter.hp;
     perform_drug_effect(critter, proto->item.data.drug.stat, proto->item.data.drug.amount, true);
     int gained = critter->data.critter.hp - hpBefore;
-    if (gained > 0 && combat_rt_active()) {
+    // Realtime fights only: in Turn-based (MODS "Combat") a heal lands at once, as in the original.
+    if (gained > 0 && combat_rt_enabled() && combat_rt_active()) {
         critter->data.critter.hp = hpBefore;
         if (!combat_rt_heal_over_time(critter, gained, item->pid)) {
             critter->data.critter.hp += gained; // not in the fight's table: vanilla, at once

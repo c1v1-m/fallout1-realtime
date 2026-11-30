@@ -1,0 +1,68 @@
+# TURN-BASED: LT LOCKS, RT ATTACKS, R3 IS THE ORIGINAL'S CALLED SHOT (MODS "Combat" Turn-based, D6, 2026-11-25). A
+# knife raider spawned hostile two rows south opens an original fight; PE 1 keeps him first. The dude (AG 6 = 8 AP,
+# a 10mm pistol, Small Guns 150) holds LT on his turn: the lock takes the raider -- the pointer glued on him in the
+# attack cursor with the chance over him, what RT will hit -- and one RT press is one shot through the original
+# (combat_attack_this): [COMBAT/tb-attack] at the pistol's 5 AP, 3 left. X reloads at the original's 2, and the D-pad
+# Right hold ends the turn with 1 left. On his
+# next turn, LT still held, R3 opens the original's called-shot window on the locked raider; A takes the part the
+# window opens on, and the aimed shot costs the pistol's 5 + 1. `screen` = the presented frame.
+#   1 his first turn, LT held: the lock on the raider (crosshair, %)   2 the called-shot window on his second turn
+name tb-pad-attack
+map DESERT1.MAP
+seed 1
+duration 70
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude skill small_guns 150
+dude wield 8
+dude item 29 24
+
+spawn 16777291 20500 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 turn-1-lock-and-shoot
+axis +200 LT 32767
+screen +600
+axis +200 RT 32767
+axis +150 RT -32768
+wait +100 ready 8000
+note +200 reload
+tap +200 X
+wait +300 ready 8000
+note +200 end-turn
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+
+wait +0 turn 40000
+note +100 turn-2-called-shot
+tap +400 R3 150
+screen +900
+tap +400 A
+wait +100 ready 8000
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+axis +100 LT -32768
+wait +0 enemy 10000
+note +1000 end
+
+expect autotest\] start .*combat=tb
+expect \[INPUT/tb-pad\] LT -> lock target=\d+ pid=16777291 ok=1
+expect \[INPUT/tb-pad\] RT -> attack target=\d+ pid=16777291 ok=1 why=lock
+expect \[COMBAT/tb-attack\] who=DUDE .*->pid=16777291 weapon=8 .*ap=5 left=3 rc=0
+# X: the reload at the original's 2 AP (the reload animation's, MODS "Reload animation"), 1 left
+expect \[ACTION/reload-anim\] pid=8 .*ap=1
+expect \[ACTION/reload\] ap=1 anim=1
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=1
+expect \[COMBAT/tb-turn-end\] round=1 who=DUDE .*ap=1 .*why=space
+# the original's called-shot window: modal, 424x309 (combat.cc), and the aimed shot at 5 + 1
+expect \[INPUT/tb-pad\] R3 -> called-shot target=\d+ pid=16777291 ok=1 why=lock
+expect autotest\] modal win=.* size=424x309
+expect \[COMBAT/tb-attack\] who=DUDE .*->pid=16777291 weapon=8 .*ap=6 left=2 rc=0
+expect \[INPUT/tb-pad\] R3 -> called-shot result=\d
+expect-count 2 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout
+expect-not \[FLOW/intent\]
+expect-not \[COMBAT/attack\]

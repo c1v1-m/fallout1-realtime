@@ -804,7 +804,10 @@ void gmouse_bk_process()
         // and what walking to it costs". On a pad the pointer is never parked deliberately -- it is
         // just wherever the stick last shoved it -- so the question it answers is one the player is
         // not asking. Movement comes from the left stick and targets come from the picker.
-        if (combat_rt_stick_walking() || gamepad_ui_get_controller() != NULL) {
+        // ...except for the mouse in the original's fight (MODS "Combat" Turn-based, a Steam Deck's trackpad beside
+        // the pad): there the hex's AP number is how a click-walk is priced before it is paid.
+        bool tbMouse = combat_rt_tb_fight() && gamepad_ui_mouse_in_use();
+        if (combat_rt_stick_walking() || (gamepad_ui_get_controller() != NULL && !tbMouse)) {
             Rect tmp;
             if (gmouse_3d_reset_flat_fid(&tmp) == 0) {
                 tile_refresh_rect(&tmp, map_elevation);
@@ -2672,7 +2675,13 @@ static int gmouse_check_scrolling(int x, int y, int cursor)
     // forever -- a whole-screen redraw each time (trace_2026-10-08_215600: 171 full redraws done
     // inside the cursor process during the escape). Nothing is lost: the follow-cam undid every
     // scroll anyway.
-    if (combat_rt_enabled()) {
+    //
+    // ⚠️ THE CAMERA'S OWN CONDITION, NOT THE COMBAT MODE (MODS "Combat", 2026-11-24): the follow-cam is
+    // the world's and runs in Turn-based too, between fights -- but not inside one (combat_rt_update is
+    // frozen for it), and there the original's edge scroll is the only way a mouse player looks about.
+    // ...unless the pad drives the fight: then the pad's pump runs the follow-cam there too, and the pointer
+    // it glues on a target near the edge would drag the map (combat_rt_follow_cam_on).
+    if (combat_rt_follow_cam_on()) {
         return -1;
     }
 

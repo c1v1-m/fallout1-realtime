@@ -1,0 +1,82 @@
+# TURN-BASED: LB'S STIMPAK, BACK'S INVENTORY, ENEMY-TURN PRESSES (MODS "Combat" Turn-based, D6, 2026-11-25). A knife
+# raider spawned hostile two rows south opens an original fight; PE 1 keeps him first. The dude (AG 6 = 8 AP, 100 of
+# 300 HP, three stimpaks, a 10mm pistol) on his first turn: LB takes the LB slot's stimpak at the original price of an
+# item used from the hand (2 AP; it heals at once, no realtime pool), BACK opens the inventory at the original's
+# 4 - Quick Pockets (4 here), BACK again closes it, and the D-pad Right hold ends the turn (END TURN: the raider is up).
+# On the raider's turn every press is made again -- A, RT, LB, BACK, the stick -- and none of them does anything: the
+# dude's next turn starts with all 8 AP, no second stimpak, no second inventory, no walk. His two frag grenades are the RB
+# slot's own pick: Turn-based has no quick throw, so the slot's mark is hidden and RB only buzzes. `screen` = the
+# presented frame.
+#   1 the inventory BACK opened in the fight (its 4 AP already off the strip: 2 left), the RB slot blank
+name tb-pad-items
+map DESERT1.MAP
+seed 1
+duration 60
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude curhp 100
+dude skill small_guns 150
+dude wield 8
+dude item 29 24
+dude item 40 3
+dude item 25 2
+
+spawn 16777291 20500 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 turn-1-stimpak
+tap +200 LB
+wait +200 ready 8000
+note +200 turn-1-inventory
+tap +200 BACK
+screen +1200
+tap +400 BACK
+wait +300 ready 8000
+note +200 turn-1-end
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+
+wait +0 enemy 10000
+note +200 enemy-turn-presses
+tap +100 A
+axis +200 RT 32767
+axis +150 RT -32768
+tap +200 LB
+tap +200 BACK
+axis +200 LY -32000
+axis +300 LY 0
+
+wait +0 turn 40000
+note +500 turn-2
+tap +200 RB
+pad +500 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+note +1000 end
+
+expect autotest\] start .*combat=tb
+# LB: the slot's stimpak at the hand's 2 AP, healed at once
+expect quick-slot-use\] slot=0 pid=40
+expect \[ACTION/quick-use\] pid=40 hp=\d+->\d+ pool=0 ap=6 cost=2
+expect \[STATE/tb-ap\] ap=6 free=0 turn=DUDE
+# BACK: the original's inventory price (4 - Quick Pockets) out of the 6 left
+expect autotest\] modal .*inv=1
+expect \[STATE/tb-ap\] ap=2 free=0 turn=DUDE
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=2
+# the RB slot's grenade: no quick throw in Turn-based -- refused, and its mark hidden (screen 1)
+expect quick-slot-refused] slot=1 pid=25 why=turn-based-throw
+# the raider's turn: the presses are dropped, nothing of them reaches the dude's next turn
+expect \[INPUT/tb-pad\] A -> dropped why=not-his-turn
+expect \[COMBAT/tb-turn\] round=2 who=DUDE .*ap=8 free=0
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=8
+expect-count 1 \[ACTION/quick-use\]
+expect-count 1 autotest\] modal .*inv=1
+expect-count 0 \[INPUT/tb-pad\] stick -> walk
+expect-count 0 \[INPUT/tb-pad\] RT -> attack
+expect-not \[COMBAT/tb-end\]
+expect-count 1 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout
+expect-not \[FLOW/intent\]

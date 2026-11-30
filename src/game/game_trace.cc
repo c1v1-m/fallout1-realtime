@@ -747,7 +747,9 @@ void trace_event(TraceCat cat, const char* sub, const char* fmt, ...)
 
     double now = trace_session_ms();
 
-    if (trace_cat_coalesces(cat)) {
+    // The Turn-based lines ("tb-*", MODS "Combat") are one per press or turn and never storm, and two different
+    // ones often come back to back (an END TURN press, then the turn's end): coalesced, the first was lost.
+    if (trace_cat_coalesces(cat) && strncmp(sub, "tb-", 3) != 0) {
         if (g_pend_active && g_pend_cat == cat && strcmp(g_pend_sub, sub) == 0) {
             g_pend_count++;
             g_pend_last_ms = now;

@@ -78,6 +78,9 @@ void intface_set_combat_box_sound(bool on);
 // Repairs the dude's weapon animation code when a swap animation failed to finish (realtime can
 // cancel it). Cheap and idempotent; combat_rt calls it once a frame. See the note in intface.cc.
 void intface_reconcile_weapon_fid();
+// A Turn-based fight began (combat_begin's anim_stop): a swap that did not block may have been cut with
+// its callbacks, so its flag is dropped and the sprite made to match the hand.
+void intface_weapon_swap_cut();
 int intface_get_attack(int* hitMode, bool* aiming);
 int intface_update_items(bool animated);
 int intface_toggle_items(bool animated);

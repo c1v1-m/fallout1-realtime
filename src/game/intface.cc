@@ -1128,6 +1128,13 @@ int intface_load(DB_FILE* stream)
 
     intface_update_items(false);
 
+    // A save made in an original fight (MODS "Combat" Turn-based) left the END TURN / END COMBAT window
+    // open. Loaded in Realtime, its fight is read past (combat_load) and nothing would ever close the
+    // window again -- that rect is the realtime box's there (intface_rt_combat_box_tick).
+    if (combat_rt_enabled()) {
+        endButtonsVisible = false;
+    }
+
     if (endButtonsVisible != endWindowOpen) {
         if (endButtonsVisible) {
             intface_end_window_open(false);
@@ -1325,6 +1332,10 @@ static IntfaceSlot intface_slot_at(int barX, int y, int width)
 static int heal_slot_pid = -2;
 static int heal_slot_count = -1;
 
+// The heal slot was painted ON the end-turn box (no side panel) and nothing has painted the box since --
+// what Turn-based clears off it before its curtains need the rect (intface_update_heal_slot).
+static bool heal_slot_on_box = false;
+
 // The LB quick slot's painted state, the same cache shape as the heal slot's.
 static int lb_slot_pid = -2;
 static int lb_slot_count = -1;
@@ -1340,6 +1351,31 @@ void intface_invalidate_heal_slot()
 }
 
 static void pad_badge_pill(unsigned char* buf, int pitch, int w, int h, int cx, int cy, const char* text, int color);
+static void intface_rt_box_paint(Art* art, int frame, bool lights);
+
+// A quick slot taken off a side strip (count -1, MODS "Combat" Turn-based: a throwable the slot does not throw
+// there): the strip's own picture comes back over its rect -- the HRP piece when the strip has one
+// (intface_side_art_paint, painted the same way into a scratch strip), else the strip's plain black.
+static void intface_slot_hide(bool leftStrip, unsigned char* dest, int pitch, int stripW, int x, int y)
+{
+    unsigned char* strip = (unsigned char*)mem_malloc(stripW * INTERFACE_BAR_HEIGHT);
+    if (strip == NULL) {
+        buf_fill(dest + pitch * y + x, HEAL_SLOT_W, HEAL_SLOT_H, pitch, colorTable[0]);
+        return;
+    }
+    memset(strip, colorTable[0], stripW * INTERFACE_BAR_HEIGHT);
+    Art* art = load_frame(leftStrip ? "art\\intrface\\HR_IFACELFT1.FRM" : "art\\intrface\\HR_IFACERHT1.FRM");
+    if (art != NULL) {
+        intface_side_art_paint(art, leftStrip, strip, stripW, stripW);
+        mem_free(art);
+    }
+    int w = std::min(HEAL_SLOT_W, stripW - x);
+    int h = std::min(HEAL_SLOT_H, INTERFACE_BAR_HEIGHT - y);
+    if (w > 0 && h > 0) {
+        buf_to_buf(strip + stripW * y + x, w, h, stripW, dest + pitch * y + x, pitch);
+    }
+    mem_free(strip);
+}
 
 // --- THE LB QUICK SLOT (2026-10-15) ----------------------------------------------------------------
 //
@@ -1349,7 +1385,8 @@ static void pad_badge_pill(unsigned char* buf, int pitch, int w, int h, int cx, 
 // (held, waiting for the release) gets its label in red. Keyboard: T.
 void intface_update_quick_slot_lb(Object* item, int count, bool armed)
 {
-    if (interfaceWindow == -1 || !combat_rt_enabled() || sideArtLeftWindow == -1) {
+    // The pad's world, in both combat modes (MODS "Combat").
+    if (interfaceWindow == -1 || !combat_rt_module_active() || sideArtLeftWindow == -1) {
         return;
     }
     unsigned char* buffer = win_get_buf(sideArtLeftWindow);
@@ -1376,6 +1413,13 @@ void intface_update_quick_slot_lb(Object* item, int count, bool armed)
     }
     int pitch = stripW;
     unsigned char* base = buffer + pitch * HEAL_SLOT_Y + x;
+
+    if (count < 0) {
+        intface_slot_hide(true, buffer, pitch, stripW, x, HEAL_SLOT_Y);
+        Rect hidden = { x, HEAL_SLOT_Y, x + HEAL_SLOT_W - 1, HEAL_SLOT_Y + HEAL_SLOT_H - 1 };
+        win_draw_rect(sideArtLeftWindow, &hidden);
+        return;
+    }
 
     CacheEntry* frameHandle;
     unsigned char* frame = art_ptr_lock_data(art_id(OBJ_TYPE_INTERFACE, 104, 0, 0, 0), 0, 0, &frameHandle);
@@ -1419,8 +1463,26 @@ void intface_update_quick_slot_lb(Object* item, int count, bool armed)
 
 void intface_update_heal_slot(Object* item, int count, bool armed)
 {
-    // Turn-based still owns the end-turn box (it is where END TURN / END COMBAT appear), so stay off.
-    if (interfaceWindow == -1 || !combat_rt_enabled()) {
+    if (interfaceWindow == -1 || !combat_rt_module_active()) {
+        return;
+    }
+
+    // ⚠️ TURN-BASED OWNS THE END-TURN BOX (MODS "Combat"): its curtains and the END TURN / END COMBAT
+    // buttons open on that rect, so on a screen with no side panel the slot is not painted there at all.
+    // One a realtime game left on it (the mode changes at a load) gives way to the box's closed art, but
+    // never over curtains already open (a loaded mid-fight save).
+    if (!combat_rt_enabled() && sidePanelWindow == -1) {
+        if (heal_slot_on_box && !endWindowOpen) {
+            CacheEntry* handle;
+            Art* art = art_ptr_lock(art_id(OBJ_TYPE_INTERFACE, 104, 0, 0, 0), &handle);
+            if (art != NULL) {
+                intface_rt_box_paint(art, 0, false);
+                art_ptr_unlock(handle);
+            }
+            heal_slot_on_box = false;
+        }
+        heal_slot_pid = -2;
+        heal_slot_count = -1;
         return;
     }
 
@@ -1441,6 +1503,17 @@ void intface_update_heal_slot(Object* item, int count, bool armed)
 
     IntfaceSlot slot = intface_slot_at(HEAL_SLOT_X, HEAL_SLOT_Y, HEAL_SLOT_W);
     unsigned char* base = slot.buffer + slot.pitch * slot.y + slot.x;
+
+    // Hidden (count -1): only out on the side strip -- on the bar itself Turn-based never paints it (above).
+    if (count < 0) {
+        if (slot.side) {
+            intface_slot_hide(false, slot.buffer, slot.pitch, slot.pitch, slot.x, slot.y);
+            Rect hidden = { slot.x, slot.y, slot.x + HEAL_SLOT_W - 1, slot.y + HEAL_SLOT_H - 1 };
+            win_draw_rect(slot.window, &hidden);
+        }
+        heal_slot_on_box = false;
+        return;
+    }
 
     if (slot.side) {
         // Out in the black there is no bar art to frame it, so it brings its own: the end-turn
@@ -1493,6 +1566,8 @@ void intface_update_heal_slot(Object* item, int count, bool armed)
         count > 0 ? colorTable[992] : colorTable[31744]);
 
     text_font(oldFont);
+
+    heal_slot_on_box = !slot.side;
 
     Rect rect = { slot.x, slot.y, slot.x + HEAL_SLOT_W - 1, slot.y + HEAL_SLOT_H - 1 };
     win_draw_rect(slot.window, &rect);
@@ -2696,8 +2771,12 @@ void intface_update_hit_points(bool animate)
     // 51.24 to 52.70, both at a jab). combat_rt_update ticks the roll on every frame, fight or not,
     // so only a screen with a loop of its own -- the inventory, a conversation -- still gets the
     // vanilla roll, where nothing moves while it plays.
+    //
+    // Turn-based too, between its fights: only combat_rt_update ticks the roll, and a Turn-based fight
+    // never returns to it until the fight is over -- there the original's blocking roll plays instead.
     if (animate
-        && (combat_rt_active() || (combat_rt_enabled() && !inven_any_open() && !dialog_active()))) {
+        && (combat_rt_active()
+            || (combat_rt_module_active() && !combat_rt_tb_fight() && !inven_any_open() && !dialog_active()))) {
         intface_hp_roll_start();
         return;
     }
@@ -2843,6 +2922,21 @@ void intface_update_move_points(int actionPoints, int bonusMove)
     if (combat_rt_enabled()) {
         actionPoints = combat_rt_player_ap();
         bonusMove = combat_rt_move_blocked() ? 0 : combat_rt_bonus_move_ap();
+    }
+
+    // Turn-based (MODS "Combat"): the callers' own numbers, as the original draws them -- green AP and
+    // yellow Bonus Move on his turn, all red (-1) on the others, dark (0, 0) after the fight. Traced once
+    // per change, what the player sees.
+    if (combat_rt_turn_based()) {
+        static int tracedAp = -1000;
+        static int tracedBonus = -1000;
+        if (actionPoints != tracedAp || bonusMove != tracedBonus) {
+            tracedAp = actionPoints;
+            tracedBonus = bonusMove;
+            Object* whose = combat_whose_turn();
+            trace_event(TRACE_STATE, "tb-ap", "ap=%d free=%d turn=%s", actionPoints, bonusMove,
+                whose == NULL ? "none" : (whose == obj_dude ? "DUDE" : "NPC"));
+        }
     }
 
     buf_to_buf(movePointBackground, 90, 5, 90, interfaceBuffer + 14 * 640 + 316, 640);
@@ -3959,6 +4053,19 @@ void intface_reconcile_weapon_fid()
     }
 }
 
+// A swap that did not block (out of a fight, below) can be cut half-way by a Turn-based fight's
+// anim_stop. Its must-call callbacks still run then, but the body is stood in whatever art the cut left,
+// and the repair above is the main loop's -- which does not run again until the fight is over. So it is
+// done here, at the fight's start; the flag is dropped too, should anything have left it up.
+void intface_weapon_swap_cut()
+{
+    if (intface_fid_is_changing) {
+        intface_fid_is_changing = false;
+        intface_redraw_items();
+    }
+    intface_reconcile_weapon_fid();
+}
+
 // 0x455C74
 static void intface_change_fid_animate(int previousWeaponAnimationCode, int weaponAnimationCode)
 {
@@ -4011,7 +4118,11 @@ static void intface_change_fid_animate(int previousWeaponAnimationCode, int weap
     // exist to make the frozen frames safe to look at. Un-frozen there is nothing to protect
     // against, and combat_rt already refuses to fire while anim_busy(obj_dude) holds -- which it
     // does for the whole swap.
-    if (combat_rt_enabled()) {
+    //
+    // Turn-based too, between fights (the world runs on as in realtime there). Inside its fights the swap
+    // blocks as the original's does: the bar off and the clock up until it is done -- and the pump that
+    // repairs a non-blocking one (intface_reconcile_weapon_fid) is the main loop's, frozen for the fight.
+    if (combat_rt_enabled() || (combat_rt_module_active() && !combat_rt_tb_fight())) {
         return;
     }
 

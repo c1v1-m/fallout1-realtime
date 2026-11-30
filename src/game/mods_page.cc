@@ -9,6 +9,7 @@
 #include "game/combat_rt.h"
 #include "game/config.h"
 #include "game/critter.h"
+#include "game/game_trace.h"
 #include "game/gamepad_ui.h"
 #include "game/gdialog.h"
 #include "game/gconfig.h"
@@ -64,7 +65,8 @@ struct ModsOption {
 // movement and the row labelled Free movement switched the language. The static_asserts under the
 // table are the guard -- add a row in ONE place and the build stops.
 enum {
-    MODS_TRAVEL_SPEED,
+    MODS_COMBAT_MODE, // row 0: the rows keep their places from the bottom, where the MODS screen tests count them
+    MODS_TRAVEL_SPEED, // the row the screen opens on (mods_page), as it did before Combat sat above it
     MODS_DOOR_MAGNET,
     MODS_NPC_SLIDE,
     MODS_KNOCKDOWN_AGILITY,
@@ -95,6 +97,20 @@ enum {
 };
 
 static constexpr ModsOption mods_options[MODS_COUNT] = {
+    {
+        // The index is the cfg value (realtime_combat): the original first, as on the other rows.
+        "Combat",
+        { "Turn-based", "Realtime" },
+        {
+            "Fights in turns, as the original: AP, END TURN, END COMBAT.",
+            "Fights in real time, as this build plays them.",
+        },
+        {
+            "Takes effect when you load a save or start a new game.",
+            "Takes effect when you load a save or start a new game.",
+        },
+        2,
+    },
     {
         "Travel speed",
         { "Normal", "Brisk", "Fast", "Very fast" },
@@ -476,6 +492,7 @@ static constexpr bool mods_label_is(int index, const char* expected)
     return *a == *expected;
 }
 
+static_assert(mods_label_is(MODS_COMBAT_MODE, "Combat"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_TRAVEL_SPEED, "Travel speed"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_DOOR_MAGNET, "Doorway assist"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_NPC_SLIDE, "Walk around people"), "MODS row order drifted");
@@ -718,6 +735,9 @@ static int mods_win = -1;
 // them since the file was written, and the row must show what the game is actually doing.
 static void mods_load()
 {
+    // The mode the NEXT load or new game will run, as the resolution rows show the next start's.
+    mods_value[MODS_COMBAT_MODE] = combat_rt_get_realtime_pending() != 0 ? 1 : 0;
+
     float travel = anim_get_travel_speed();
     mods_value[MODS_TRAVEL_SPEED] = 0;
     for (int i = 0; i < 4; i++) {
@@ -802,6 +822,17 @@ static void mods_load()
 static void mods_apply(int index)
 {
     switch (index) {
+    case MODS_COMBAT_MODE: {
+        // ⚠️ NOT LIVE, the one game rule on this screen that is not: a realtime fight cannot be handed to
+        // the turn scheduler half-way (nor back), and the screen is reachable in the middle of one. The
+        // cfg and the pending value change now; the mode at the next load or new game (combat_rt_reset,
+        // main_load_new). Default Realtime -- his setting.
+        int v = mods_value[index] != 0 ? 1 : 0;
+        combat_rt_set_realtime_pending(v);
+        config_set_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_REALTIME_COMBAT_KEY, v);
+        trace_event(TRACE_FLOW, "mods-set", "row=combat value=%s", v != 0 ? "realtime" : "turn-based");
+        break;
+    }
     case MODS_TRAVEL_SPEED: {
         float v = mods_travel_values[mods_value[index]];
         anim_set_travel_speed(v);
@@ -1185,7 +1216,10 @@ void mods_page()
         return;
     }
 
-    mods_sel = 0;
+    // ⚠️ OPENS ON TRAVEL SPEED, NOT ON THE TOP ROW. Combat sits above it now and has two values, so an LB / RB /
+    // left / right pressed right after opening -- the travel-speed press it always was -- switched the combat mode
+    // for the next load and the cfg, unseen until a load played the other one. One UP reaches it.
+    mods_sel = MODS_TRAVEL_SPEED;
     mods_load();
 
     // Same deal every modal screen on this pad makes: tell the gamepad layer that this screen

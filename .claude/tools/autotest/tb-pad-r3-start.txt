@@ -1,0 +1,36 @@
+# TURN-BASED: R3 ON SOMEONE OUT OF A FIGHT OPENS IT WITH A CALLED SHOT (MODS "Combat" Turn-based, D6, 2026-11-25). As
+# tb-pad-start, but the press is R3: the fight opens the original way (combat_attack_this -> combat(), the dude first)
+# and its opening attack is the called shot -- the original's window comes up as his first turn begins, as it does for
+# an AIMED slot's click out of a fight in the original, and A takes the part it opens on (the pistol's 5 + 1 AP).
+# `screen` = the presented frame.
+#   1 the called-shot window at the start of the fight R3 opened
+name tb-pad-r3-start
+map DESERT1.MAP
+seed 1
+duration 40
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude hp 300
+dude skill small_guns 150
+dude wield 8
+dude item 29 24
+
+spawn 16777291 20500 rot 5 wield 4 team 1
+
+axis 1700 LT 32767
+tap 2400 R3 150
+wait 2600 combat 10000
+screen +2500
+tap +300 A
+wait +100 ready 10000
+axis +200 LT -32768
+note +2000 end
+
+expect autotest\] start .*combat=tb
+expect \[INPUT/tb-pad\] R3 -> called-shot target=\d+ pid=16777291 ok=1 why=lock .*fight=0
+expect \[COMBAT/tb-begin\] resume=0 atk=18000 atkPid=16777216 def=\d+ defPid=16777291 .*first=16777216
+expect autotest\] modal win=.* size=424x309
+expect \[COMBAT/tb-attack\] who=DUDE .*->pid=16777291 weapon=8 .*ap=6 left=2 rc=0
+expect-count 1 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout

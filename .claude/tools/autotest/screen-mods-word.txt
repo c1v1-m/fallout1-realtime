@@ -1,5 +1,6 @@
 # The MODS row "Name the action" (from Fallout 2 Realtime 2026-11-07): the pause menu, PREFERENCES, X for MODS,
-# then up four rows from the top (the list wraps) onto it. Shot Off, RB, shot On, LB back to Off, B out of all three.
+# then up onto Combat (row 0; MODS opens on Travel speed under it since 2026-11-26) and four rows from the top (the
+# list wraps) onto it. Shot Off, RB, shot On, LB back to Off, B out of all three.
 # 26 rows at 480 lines since Blast ring (2026-11-10): every row must still fit, the help band below them.
 name screen-mods-word
 map DESERT1.MAP
@@ -15,9 +16,11 @@ tap 2700 DOWN
 tap 3200 A
 # X opens MODS from Preferences
 tap 4600 X
-# the top row wraps to the bottom: Internal resolution, Screen resolution, Blast ring, Name the action
-tap 5800 UP
-tap 6300 UP
+# Travel speed up onto Combat, the top row, which wraps to the bottom: Internal resolution, Screen resolution, Blast
+# ring, Name the action
+tap 5600 UP
+tap 6000 UP
+tap 6400 UP
 tap 6800 UP
 tap 7300 UP
 shot 8100

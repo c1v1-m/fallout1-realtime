@@ -1,6 +1,6 @@
 # The MODS row "Blast ring" (from Fallout 2 Realtime 2026-11-08): the pause menu, PREFERENCES, X for MODS, then up
-# three rows from the top (the list wraps) onto it. Shot on Awareness (the default), LB, shot Off, RB back to
-# Awareness, B out of all three.
+# onto Combat (row 0; MODS opens on Travel speed under it since 2026-11-26) and three rows from the top (the list
+# wraps) onto it. Shot on Awareness (the default), LB, shot Off, RB back to Awareness, B out of all three.
 # 26 rows at 480 lines: the window is 428 of its 430 px, pitch 12 (the lineH + 2 floor). Every row must still fit,
 # the help band below them. A 27th row would grow the window past 430.
 name screen-mods-blast
@@ -17,9 +17,11 @@ tap 2700 DOWN
 tap 3200 A
 # X opens MODS from Preferences
 tap 4600 X
-# the top row wraps to the bottom: Internal resolution, Screen resolution, Blast ring
-tap 5800 UP
-tap 6300 UP
+# Travel speed up onto Combat, the top row, which wraps to the bottom: Internal resolution, Screen resolution, Blast
+# ring
+tap 5600 UP
+tap 6000 UP
+tap 6400 UP
 tap 6800 UP
 shot 7600
 tap 8400 LB

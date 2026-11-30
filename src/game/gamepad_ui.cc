@@ -469,6 +469,13 @@ void gamepad_ui_set_suppress_snap(bool active)
     gpui_suppress_snap = active;
 }
 
+// MODS "Combat" Turn-based: the pad in the original's fight (defined with gamepad_ui_tb_turn_tick).
+static bool gpui_tb_turn_open = false; // inside combat_input: his turn
+static bool gpui_tb_end_requested = false; // the D-pad Right hold, for his turn's pump to decide and press
+static bool gpui_tb_quiet();
+static void gpui_tb_end_press();
+static Object* gpui_slot_widget_item(int slot, int* count);
+
 int gamepad_ui_take_loot_quick()
 {
     int q = gpui_loot_quick;
@@ -964,7 +971,13 @@ static void gpui_action_buttons(SDL_GameController* pad, int* dx, int* dy, int* 
         }
         bool postKillCooldown = get_time() - gpui_combat_a_time < GPUI_POST_KILL_LOOT_MS;
 
-        if (aEdge) {
+        if (aEdge && gpui_tb_quiet()) {
+            // MODS "Combat" Turn-based: an enemy's turn, or his own swing or step. The press is dropped -- not
+            // queued for the prompt (which acts on his next turn's tick, or after the fight), and no click.
+            gpui_a_interacting = false;
+            aLooting = false;
+            trace_event(TRACE_INPUT, "tb-pad", "A -> dropped why=%s", gpui_tb_turn_open ? "busy" : "not-his-turn");
+        } else if (aEdge) {
             // A-button arbitration: attack vs. world interact.
             //  - Menu / dialog ALWAYS interact (so A picks a button / reply; a stale lock or
             //    hostile-in-range left over from combat must not swallow the click).
@@ -1971,7 +1984,12 @@ static void gpui_button_shortcuts(SDL_GameController* pad)
                 gpui_open_dpad_screen(GPUI_DPAD_AUTOMAP);
                 break;
             case GPUI_DPAD_END_COMBAT:
-                if (combat_rt_end_combat()) {
+                // MODS "Combat" Turn-based: END TURN, or END COMBAT when the original would let him go -- decided
+                // and pressed by his turn's pump (gpui_tb_end_press), because the original's question pumps
+                // process_bk, and this is the mouse hook.
+                if (combat_rt_tb_fight()) {
+                    gpui_tb_end_requested = true;
+                } else if (combat_rt_end_combat()) {
                     gsound_play_sfx_file("ib1p1xx1");
                 } else {
                     gsound_play_sfx_file("iisxxxx1");
@@ -3607,7 +3625,9 @@ static bool gpui_inject_start(Object* item, int apCost, bool followUp = false, b
     gpui_inject_at = get_time();
     combat_rt_inject_begin(obj_dude);
     if (!followUp) {
-        gpui_chain_slot = gpui_quick_use_slot; // a slot's own press may chain; anything else may not
+        // a slot's own press may chain; anything else may not -- nor anything in the original's fight, where
+        // each one is a use from the hand at its price (gpui_quick_use_cost)
+        gpui_chain_slot = combat_rt_tb_fight() ? -1 : gpui_quick_use_slot;
         gpui_chain_count = 0;
         gpui_chain_last_instant = false;
         gpui_chain_retry = false;
@@ -3826,6 +3846,19 @@ int gamepad_ui_pack_ap_cost()
     return gpui_pack_cost();
 }
 
+// What a quick slot's drug or tool costs. Realtime: the pack's (gpui_pack_cost). In the original's fight
+// (MODS "Combat" Turn-based, D6): an item used FROM THE HAND, which is what a slot stands for there --
+// item_mp_cost's 2 for anything that is not a weapon. The wheels reach into the pack and keep its price.
+#define GPUI_TB_HAND_USE_AP 2
+
+static int gpui_quick_use_cost()
+{
+    if (gpui_quick_use_slot != -1 && combat_rt_tb_fight()) {
+        return GPUI_TB_HAND_USE_AP;
+    }
+    return gpui_pack_cost();
+}
+
 static void gpui_quick_use(int pid)
 {
     // ⚠️ COSTS 2 AP AND REFUSES WHEN YOU CANNOT PAY (2026-08-29). It used to charge only when
@@ -3840,14 +3873,16 @@ static void gpui_quick_use(int pid)
     //
     // QUICK POCKETS (2026-10-11, his idea: "quick pocket by mohl snížit cenu stimpacku o 1") -- and
     // since 2026-10-19 the whole price is the pack's (gpui_pack_cost): 4, less one per rank.
-    int apCost = gpui_pack_cost();
+    // (A slot's in the original's fight: the hand's, gpui_quick_use_cost.)
+    int apCost = gpui_quick_use_cost();
     if (combat_rt_player_ap() < apCost) {
         if (gpui_ap_wait_slot != -1 && gpui_ap_wait_slot == gpui_quick_use_slot) {
             return; // still waiting for the pool (gpui_ap_wait_tick)
         }
         gsound_play_sfx_file("iisxxxx1");
         trace_event(TRACE_ACTION, "quick-use-refused", "pid=%d why=ap ap=%d", pid, combat_rt_player_ap());
-        if (gpui_quick_use_slot != -1) {
+        // Waiting for AP is realtime's: the original's turn gives none back.
+        if (gpui_quick_use_slot != -1 && !combat_rt_tb_fight()) {
             gpui_ap_wait_slot = gpui_quick_use_slot; // a held slot waits (GPUI_AP_WAIT_MS)
             gpui_ap_wait_pid = pid;
             gpui_ap_wait_since = get_time();
@@ -3913,8 +3948,8 @@ static void gpui_quick_use(int pid)
         pid, hpBefore, critter_get_hits(obj_dude), combat_rt_heal_left(), apBefore, combat_rt_player_ap(),
         apCost, perk_level(PERK_QUICK_POCKETS), gpui_injection_ms, combat_rt_active() ? 1 : 0);
 
-    // A held slot goes on from here too (GPUI_CHAIN_INSTANT_MS).
-    gpui_chain_slot = gpui_quick_use_slot;
+    // A held slot goes on from here too (GPUI_CHAIN_INSTANT_MS) -- not in the original's fight (see the jab).
+    gpui_chain_slot = combat_rt_tb_fight() ? -1 : gpui_quick_use_slot;
     gpui_chain_count = 0;
     gpui_chain_last_instant = true;
     gpui_chain_retry = false;
@@ -4581,6 +4616,16 @@ static void gpui_qs_press(int slot, bool throwOnDraw)
         gpui_qs_use_pending_slot = slot;
         gpui_qs_use_pending_since = get_time();
         trace_event(TRACE_INPUT, "quick-slot-use", "slot=%d pid=%d", slot, item->pid);
+        return;
+    }
+    // ⚠️ NO QUICK THROW IN TURN-BASED (MODS "Combat"). The throw is realtime's machine -- drawn on the press, thrown
+    // on the release, the gun put back for nothing -- and the original has no price for any of those steps (its
+    // grenade comes out of the pack at the inventory's, its throw at the card's, the gun back at the inventory's
+    // again). So a slot holding something to throw does nothing there, and its mark is hidden
+    // (gpui_slot_widget_item); a grenade is thrown the original way, from the hand with RT.
+    if (combat_rt_turn_based()) {
+        gsound_play_sfx_file("iisxxxx1");
+        trace_event(TRACE_INPUT, "quick-slot-refused", "slot=%d pid=%d why=turn-based-throw", slot, item->pid);
         return;
     }
     if (gpui_qt_state != GPUI_QT_IDLE) {
@@ -5354,7 +5399,7 @@ static void gpui_quick_wear(int pid)
 // price the drugs have.
 static void gpui_quick_use_item(int pid)
 {
-    int apCost = gpui_pack_cost();
+    int apCost = gpui_quick_use_cost();
     if (combat_rt_player_ap() < apCost) {
         gsound_play_sfx_file("iisxxxx1");
         return;
@@ -8495,7 +8540,8 @@ static void gpui_aim_wheel(SDL_GameController* pad)
     // the target lock instead -- *"neee LB bude jen reload, srát na zámek"*: LB is the reload and
     // nothing else (its release, gpui_button_shortcuts), and the lock is LT's hold alone.
     // R3: open the called-shot window on the click, or refuse audibly.
-    if (r3Edge) {
+    // (MODS "Combat" Turn-based: R3 is a called shot in the original's window, combat_rt's rt_tb_aim_tick.)
+    if (r3Edge && !combat_rt_turn_based()) {
         // ⚠️ A TARGET IS NOT NEEDED (2026-10-17, "R3 by mělo fungovat i mimo, prostě si
         // předpřipravit aim"): with nobody in reach the window opens anyway, on a stand-in figure and
         // without chances, and binds the part for the shots to come. What still refuses is the WEAPON
@@ -8801,6 +8847,11 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
     // mean. Suppressing the stick there took the rope's aiming away entirely: armed the cursor,
     // then nothing moved ("chtÃÂÃÂl jsem pouÃÂÃÂ¾ÃÂÃÂ­t provaz, ale najednou right joystick nefungoval").
     // The picker already stands aside for the same reason a few lines below.
+    // ⚠️ IN A TURN-BASED FIGHT THE BAR IS NO TEST OF IT (MODS "Combat"). The original turns the bar off for every
+    // turn that is not his and for each of his own swings and steps, and the world is still the world there: a
+    // held RT became the left button while it was off and let go of it the moment the bar came back -- a vanilla
+    // click on the world, which attacked again under the lock (CROSSHAIR) or walked him to the hidden pointer (MOVE),
+    // one press two attacks, a press from an enemy's turn acted on at the start of his. Its screens are modal.
     bool inWorld = !gamepad_ui_menu_active()
         && !in_main_menu
         && !dialog_active()
@@ -8808,7 +8859,7 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
         && !gpui_in_dpad_screen
         && !gpui_targeting_cursor_armed()
         && select_window_id == -1
-        && intface_is_enabled();
+        && (intface_is_enabled() || combat_rt_tb_fight());
 
     // The world map's exception to self_nav (see gpui_self_nav_cursor). It also stands outside
     // `inWorld`: the interface bar is merely hidden over there, so the world test can read true.
@@ -9121,7 +9172,9 @@ static void gpui_drain_requests()
         } else if (gpui_item_is_tool(item)) {
             // A tool goes the Y wheel's way: used outright, or its crosshair armed.
             if (proto_action_can_use(item->pid)) {
+                gpui_quick_use_slot = slot; // a slot's use (its price in the original's fight, gpui_quick_use_cost)
                 gpui_quick_use_item(item->pid);
+                gpui_quick_use_slot = -1;
             } else {
                 gpui_quick_use_on_item(item->pid);
             }
@@ -9343,10 +9396,243 @@ void gamepad_ui_inventory_tick()
         return;
     }
     int count;
-    Object* item = gpui_quick_slot_item(GPUI_QS_RB, &count);
+    Object* item = gpui_slot_widget_item(GPUI_QS_RB, &count);
     intface_update_heal_slot(item, count, gpui_qs_drawn(GPUI_QS_RB));
-    item = gpui_quick_slot_item(GPUI_QS_LB, &count);
+    item = gpui_slot_widget_item(GPUI_QS_LB, &count);
     intface_update_quick_slot_lb(item, count, gpui_qs_drawn(GPUI_QS_LB));
+}
+
+// --- THE PAD IN A TURN-BASED FIGHT (MODS "Combat", D6) -----------------------------------------------------
+//
+// The original's fight blocks inside combat() until it is over, so gamepad_ui_tick does not run in it. Its pump
+// is gamepad_ui_tb_turn_tick, called from INSIDE the dude's input loop (combat_input), and only there: the
+// stick, the lock, RT and R3 (combat_rt_tb_turn_tick), the requests the hook queued (gpui_drain_requests --
+// a stimpak, a reload), the wheels, the use prompt, the slots and the badges. Every price is the original's:
+// the pad's AP helpers pay his combat.ap in a fight (combat_rt_spend_ap). Enemy turns spin in
+// combat_turn_run, which runs only the camera (gamepad_ui_tb_wait_tick): a press made then does nothing and
+// is never carried into his turn or out of the fight -- the hook's shortcuts already stand down on the
+// disabled bar, the A router is held here (gpui_tb_quiet), and his turn starts with every held button spent.
+static unsigned int gpui_tb_held_mask = 0; // wheel buttons down as his turn began, not yet let go
+static bool gpui_tb_end_combat_asked = false; // Hold Right pressed END COMBAT: the original's answer is read next
+static bool gpui_tb_prev_a = false;
+
+// The buttons a wheel or the use-on hold acts on, in gpui_tb_held_mask's bit order.
+static const SDL_GameControllerButton gpui_tb_gate_buttons[] = {
+    SDL_CONTROLLER_BUTTON_A,
+    SDL_CONTROLLER_BUTTON_B,
+    SDL_CONTROLLER_BUTTON_Y,
+    SDL_CONTROLLER_BUTTON_LEFTSTICK,
+};
+
+// The world takes no pad press now: an enemy's turn, or his own swing or step (the original disables the bar
+// for those, combat_anim_begin) -- in the original's fight only.
+static bool gpui_tb_quiet()
+{
+    return combat_rt_tb_fight() && !(gpui_tb_turn_open && intface_is_enabled());
+}
+
+// What a quick slot's widget shows: its item -- or, in Turn-based, nothing at all for a throwable, which a slot
+// does not throw there (gpui_qs_press): a mark that would lie hides (count -1 blanks it, intface.cc).
+static Object* gpui_slot_widget_item(int slot, int* count)
+{
+    Object* item = gpui_quick_slot_item(slot, count);
+    if (item != NULL && combat_rt_turn_based() && gpui_item_is_throwable(item)) {
+        *count = -1;
+        return NULL;
+    }
+    return item;
+}
+
+// Everything the hook asked the main loop for and the main loop has not done: dropped, never done later.
+static void gpui_tb_drop_requests(const char* why)
+{
+    gpui_heal_pending = false;
+    gpui_qs_use_pending_slot = -1;
+    gpui_reload_pending = false;
+    gpui_exit_nav_pending = false;
+    gpui_called_shot_pending = false;
+    gpui_ap_wait_slot = -1;
+    gpui_heal_chain_end(why);
+    gpui_a_interact_deferred = false;
+}
+
+void gamepad_ui_tb_fight_begin()
+{
+    gpui_tb_drop_requests("fight");
+    // Begun out of the fight, where nothing is paid: what they took is not handed back into it (it was never
+    // its AP), and what anim_stop cut is simply over. A put-down under way lands at his feet now.
+    gpui_reload_charged = false;
+    if (gpui_inject_pending) {
+        gpui_inject_pending = false;
+        combat_rt_inject_end(obj_dude);
+    }
+    if (gpui_place_pending) {
+        gpui_place_now();
+    }
+    if (gpui_qt_state != GPUI_QT_IDLE) {
+        gpui_qt_set(GPUI_QT_IDLE);
+    }
+    // combat_rt_tb_fight_begin has closed a wheel that was up; it has no owner now.
+    gpui_wheel_owner = GPUI_WHEEL_NONE;
+    interact_prompt_reset();
+    gamepad_ui_bump_input_epoch();
+    trace_event(TRACE_INPUT, "tb-pad", "fight -> begin");
+}
+
+void gamepad_ui_tb_turn_begin()
+{
+    if (!combat_rt_tb_fight()) {
+        return;
+    }
+    gpui_tb_turn_open = true;
+    gpui_tb_end_combat_asked = false;
+    gpui_tb_end_requested = false;
+    // The hook's edges adopt the live pad (its epoch rule): a button pressed in an enemy's turn and still down
+    // is spent, its release does nothing.
+    gamepad_ui_bump_input_epoch();
+    gpui_dpad_forget();
+    gpui_tb_held_mask = 0;
+    SDL_GameController* pad = gamepad_ui_get_controller();
+    if (pad != NULL) {
+        for (int i = 0; i < (int)(sizeof(gpui_tb_gate_buttons) / sizeof(gpui_tb_gate_buttons[0])); i++) {
+            if (SDL_GameControllerGetButton(pad, gpui_tb_gate_buttons[i])) {
+                gpui_tb_held_mask |= 1u << i;
+            }
+        }
+        gpui_tb_prev_a = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
+    }
+    combat_rt_tb_turn_begin();
+    trace_event(TRACE_INPUT, "tb-pad", "turn -> begin held=%#x ap=%d free=%d", gpui_tb_held_mask,
+        obj_dude != NULL ? obj_dude->data.critter.combat.ap : -1, combat_free_move);
+}
+
+// HOLD RIGHT IN THE ORIGINAL'S FIGHT: END COMBAT when the original would let him go, else END TURN -- pressed as
+// the buttons' own keys (intface.cc: END TURN sends Space, END COMBAT Enter), so the original decides:
+// combat_input ends the turn on Space and asks combat_end on Enter. Asked first with combat_end's own first
+// loop (combat_tb_foe_fighting_on), because combat_end runs the bystanders' combat scripts and prints its
+// refusal -- pressed for every turn ended mid-fight that would be both, which no vanilla END TURN ever is.
+// From his turn's pump only: that question pumps process_bk.
+static void gpui_tb_end_press()
+{
+    Object* foe = combat_tb_foe_fighting_on();
+    if (foe != NULL) {
+        GNW_add_input_buffer(KEY_SPACE);
+        gsound_play_sfx_file("ib1p1xx1");
+        trace_event(TRACE_INPUT, "tb-pad", "Right-hold -> end-turn ap=%d free=%d foe=%d", obj_dude->data.critter.combat.ap,
+            combat_free_move, foe->id);
+    } else {
+        GNW_add_input_buffer(KEY_RETURN);
+        gpui_tb_end_combat_asked = true;
+        gsound_play_sfx_file("ib1p1xx1");
+        trace_event(TRACE_INPUT, "tb-pad", "Right-hold -> end-combat ap=%d", obj_dude->data.critter.combat.ap);
+    }
+}
+
+void gamepad_ui_tb_turn_tick()
+{
+    if (!combat_rt_tb_fight() || obj_dude == NULL || !gpui_tb_turn_open) {
+        return;
+    }
+
+    // END COMBAT pressed and refused by the original (its #103 is on the screen): the press still ends his turn.
+    if (gpui_tb_end_combat_asked) {
+        gpui_tb_end_combat_asked = false;
+        if (!combat_tb_end_pending()) {
+            GNW_add_input_buffer(KEY_SPACE);
+            trace_event(TRACE_INPUT, "tb-pad", "Right-hold -> end-turn why=end-combat-refused");
+        }
+    }
+
+    // The Right hold the hook saw (on his bar, so his turn): asked and pressed here, its key read next frame --
+    // after the refusal check above, which reads the answer to a press of the frame before.
+    if (gpui_tb_end_requested) {
+        gpui_tb_end_requested = false;
+        gpui_tb_end_press();
+    }
+
+    SDL_GameController* pad = gamepad_ui_get_controller();
+    if (pad != NULL) {
+        SDL_GameControllerUpdate();
+        gpui_trace_buttons(pad);
+    }
+
+    bool down = gpui_dude_down();
+    // His bar is on and his body free: nothing new starts otherwise (his own walk still extends).
+    bool ready = intface_is_enabled() && anim_busy(obj_dude) == 0 && !down;
+
+    combat_rt_tb_turn_tick(ready);
+
+    if (pad != NULL && gpui_tb_held_mask != 0) {
+        for (int i = 0; i < (int)(sizeof(gpui_tb_gate_buttons) / sizeof(gpui_tb_gate_buttons[0])); i++) {
+            if ((gpui_tb_held_mask & (1u << i)) != 0 && !SDL_GameControllerGetButton(pad, gpui_tb_gate_buttons[i])) {
+                gpui_tb_held_mask &= ~(1u << i);
+            }
+        }
+    }
+
+    // The requests and the wheels only on a free body: what they start registers on the dude with RESERVED,
+    // which would cut his own swing or step -- the sequence the original's turn is waiting on.
+    if (ready) {
+        gpui_drain_requests();
+    }
+    if (pad != NULL && !down && gpui_tb_held_mask == 0 && (ready || radial_wheel_is_open())) {
+        bool aNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
+        gpui_wheel_a_edge = aNow && !gpui_tb_prev_a;
+        gpui_tb_prev_a = aNow;
+        gpui_a_for_wheel = radial_wheel_is_open() && gpui_wheel_a_edge;
+        // No world pause for a wheel here: nothing moves on his turn but him.
+        gpui_skill_wheel(pad);
+        gpui_quick_wheel(pad);
+        gpui_weapon_wheel(pad);
+        gpui_aim_wheel(pad); // (its R3 is combat_rt's in Turn-based)
+        gpui_useon_arm(pad);
+        gpui_wheel_a_edge = false;
+    } else if (pad != NULL) {
+        gpui_tb_prev_a = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
+    }
+
+    interact_prompt_tick();
+
+    int count;
+    Object* item = gpui_slot_widget_item(GPUI_QS_RB, &count);
+    intface_update_heal_slot(item, count, gpui_qs_drawn(GPUI_QS_RB));
+    item = gpui_slot_widget_item(GPUI_QS_LB, &count);
+    intface_update_quick_slot_lb(item, count, gpui_qs_drawn(GPUI_QS_LB));
+    intface_update_pad_badges();
+
+    // The red hex MOVE cursor stays hidden for a pad, as in the world (gamepad_ui_tick).
+    int cursorMode = gmouse_3d_get_mode();
+    bool rightStickRecent = (get_time() - gpui_cursor_show_time) < GPUI_CURSOR_SHOW_MS;
+    gmouse_set_move_cursor_hidden(pad != NULL
+        && (cursorMode == GAME_MOUSE_MODE_MOVE || cursorMode == GAME_MOUSE_MODE_ARROW) && !rightStickRecent);
+}
+
+void gamepad_ui_tb_turn_end()
+{
+    if (!gpui_tb_turn_open) {
+        return;
+    }
+    gpui_tb_turn_open = false;
+    gpui_tb_end_combat_asked = false;
+    gpui_tb_end_requested = false;
+    // A wheel still up (Space on the keyboard ends a turn under it): it goes, nothing is picked.
+    if (radial_wheel_is_open()) {
+        radial_wheel_close();
+        gpui_wheel_owner = GPUI_WHEEL_NONE;
+    }
+    gpui_tb_drop_requests("turn");
+    interact_prompt_reset();
+    combat_rt_tb_turn_end();
+    trace_event(TRACE_INPUT, "tb-pad", "turn -> end ap=%d free=%d", obj_dude != NULL ? obj_dude->data.critter.combat.ap : -1,
+        combat_free_move);
+}
+
+void gamepad_ui_tb_wait_tick()
+{
+    if (!combat_rt_tb_fight()) {
+        return;
+    }
+    combat_rt_tb_cam_tick();
 }
 
 void gamepad_ui_tick()
@@ -9365,9 +9651,9 @@ void gamepad_ui_tick()
         // the bar, the requests (H, T, R, G, V) and the use prompt Space acts on.
         {
             int count;
-            Object* item = gpui_quick_slot_item(GPUI_QS_RB, &count);
+            Object* item = gpui_slot_widget_item(GPUI_QS_RB, &count);
             intface_update_heal_slot(item, count, gpui_qs_drawn(GPUI_QS_RB));
-            item = gpui_quick_slot_item(GPUI_QS_LB, &count);
+            item = gpui_slot_widget_item(GPUI_QS_LB, &count);
             intface_update_quick_slot_lb(item, count, gpui_qs_drawn(GPUI_QS_LB));
         }
         intface_update_aim_part(gpui_aim_last_part);
@@ -9406,9 +9692,9 @@ void gamepad_ui_tick()
     // item or the count actually changed.
     {
         int count;
-        Object* item = gpui_quick_slot_item(GPUI_QS_RB, &count);
+        Object* item = gpui_slot_widget_item(GPUI_QS_RB, &count);
         intface_update_heal_slot(item, count, gpui_qs_drawn(GPUI_QS_RB));
-        item = gpui_quick_slot_item(GPUI_QS_LB, &count);
+        item = gpui_slot_widget_item(GPUI_QS_LB, &count);
         intface_update_quick_slot_lb(item, count, gpui_qs_drawn(GPUI_QS_LB));
     }
 

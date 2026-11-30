@@ -7,6 +7,7 @@
 #include "game/actions.h"
 #include "game/anim.h"
 #include "game/combat.h"
+#include "game/combat_rt.h"
 #include "game/game_trace.h"
 #include "game/config.h"
 #include "game/critter.h"
@@ -911,7 +912,13 @@ Object* ai_search_inven(Object* critter, int check_action_points)
             }
         }
 
-        best_weapon = ai_best_weapon_for(critter, best_weapon, candidate);
+        // Realtime only (his design pick, 919bcbb): in Turn-based (MODS "Combat") the original's ranking --
+        // ranged over thrown over melee, then the price -- whatever the critter's skills.
+        if (combat_rt_enabled()) {
+            best_weapon = ai_best_weapon_for(critter, best_weapon, candidate);
+        } else {
+            best_weapon = ai_best_weapon(best_weapon, candidate);
+        }
     }
 
     return best_weapon;

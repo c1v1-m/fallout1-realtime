@@ -17,6 +17,7 @@
 
 #include <SDL.h>
 
+#include "game/combat.h" // the Turn-based waits (combat_tb_dude_input_open)
 #include "game/combat_rt.h"
 #include "game/interact_prompt.h"
 #include "game/critter.h"
@@ -24,6 +25,7 @@
 #include "game/game.h"
 #include "game/game_trace.h"
 #include "game/gamepad_ui.h"
+#include "game/gconfig.h" // game_config, the `cfg` lines' read-back
 #include "game/gdialog.h"
 #include "game/intface.h"
 #include "game/inventry.h"
@@ -116,6 +118,14 @@ namespace fallout {
 //   reaction <seconds>                 the dodger's reaction time (default 0.3)
 //   provoke                            every critter already on the dude's floor turns hostile (as a
 //                                      base alarm does) -- it still has to see him before it comes
+//   cfg <key> <value>                  a [preferences] value for THIS run (run.js passes it on the command
+//                                      line; never saved to fallout.cfg), read back as [FLOW/autotest] cfg
+//                                      -- `cfg realtime_combat 0` plays the run in Turn-based (MODS "Combat").
+//                                      There `spawn ... hostile` and `provoke` start an ORIGINAL fight at
+//                                      once, as a script's attack() does: ENGAGING, and one combat request
+//                                      from the first of them at the dude. The bot and autotest_tick do not
+//                                      run inside a Turn-based fight (it blocks in combat()): such a test is
+//                                      a timeline, whose steps run in every get_input, the fight's included.
 //   attack <teamA> <teamB>             every spawned critter of team A attacks the nearest spawned one of
 //                                      team B, as a script's attack() does (Gizmo's raid, the Skum Pitt):
 //                                      the NPC-vs-NPC fight realtime plays through engine_target. One way
@@ -263,6 +273,14 @@ static int at_mvar_count = 0;
 // (a quest step tested on its own: the guards at a door are a fight, not the door).
 static int at_clear_radius = -1;
 static bool at_provoke = false;
+
+// `cfg <key> <value>` lines: run.js puts them on the command line as [preferences]key=value, which the
+// config reads before anything else starts (gconfig_init) and never saves (gconfig_save). Here they are
+// only read back into the trace, so a run says what it ran with.
+#define AT_MAX_CFG 16
+static char at_cfg_key[AT_MAX_CFG][64];
+static char at_cfg_value[AT_MAX_CFG][64];
+static int at_cfg_count = 0;
 // "attack <teamA> <teamB>": scripted NPC-vs-NPC orders, given once the spawns stand.
 #define AT_MAX_ATTACKS 4
 static int at_attack_team[AT_MAX_ATTACKS][2];
@@ -318,7 +336,21 @@ enum {
     AT_STEP_KEY, // index = a key code, as if typed (GNW_add_input_buffer): the keyboard's own keys
     AT_STEP_MOUSE, // index = dx, value = dy: what a real mouse says on the next frame (autotest_take_mouse)
     AT_STEP_SCREEN, // a screenshot of the PRESENTED frame -- the screen surface itself, not a recomposition (at_dump_presented)
+    AT_STEP_WAIT, // index = AT_WAIT_*, value = timeout ms: the timeline stands still until the game is there
 };
+
+// `wait <ms> <what> [timeout ms]` (MODS "Combat" Turn-based tests): a turn-based fight runs on the game's pace, not
+// the wall clock's, so a press is timed from the moment the turn it belongs to is there. The lines after a wait
+// count from the moment it was met (`+<ms>`), as after an `open`.
+enum {
+    AT_WAIT_TURN, // the dude's NEXT turn: a new input loop (combat_input), his bar on, his body free
+    AT_WAIT_READY, // his turn and he can act: the bar on, the body free (a walk or a swing done)
+    AT_WAIT_ENEMY, // a fight, and not his input loop
+    AT_WAIT_COMBAT, // a fight
+    AT_WAIT_PEACE, // no fight
+    AT_WAIT_COUNT,
+};
+static const char* at_wait_names[AT_WAIT_COUNT] = { "turn", "ready", "enemy", "combat", "peace" };
 
 enum {
     AT_SCREEN_SHEET,
@@ -399,6 +431,8 @@ static Uint32 at_tl_t0 = 0; // SDL_GetTicks() at the start line
 static int at_tl_shift = 0; // ms the timeline waited for a game-loop open
 static int at_tl_next = 0;
 static int at_tl_open = -1; // the AT_STEP_OPEN step waiting for autotest_tick, or -1
+static int at_tl_wait_since = -1; // wall ms the current AT_STEP_WAIT began waiting, or -1
+static int at_tl_turn_serial = 0; // the dude's input loop the last `wait turn` was met in
 static int at_mouse_dx = 0; // AT_STEP_MOUSE motion not yet taken by the mouse hook (autotest_take_mouse)
 static int at_mouse_dy = 0;
 static int at_tl_modal = -2; // the topmost modal window last traced (-2 = none traced yet)
@@ -606,8 +640,24 @@ static bool at_parse_step(char** tok, int n)
     bool key = strcmp(tok[0], "key") == 0;
     bool mouse = strcmp(tok[0], "mouse") == 0;
     bool screen = strcmp(tok[0], "screen") == 0;
-    if (!button && !tap && !axis && !open && !note && !walkto && !talk && !shot && !key && !mouse && !screen) {
+    bool wait = strcmp(tok[0], "wait") == 0;
+    if (!button && !tap && !axis && !open && !note && !walkto && !talk && !shot && !key && !mouse && !screen && !wait) {
         return false;
+    }
+    // wait <ms> turn|ready|enemy|combat|peace [timeout ms]
+    if (wait) {
+        int what = -1;
+        for (int i = 0; n >= 3 && i < AT_WAIT_COUNT; i++) {
+            if (strcmp(tok[2], at_wait_names[i]) == 0) {
+                what = i;
+            }
+        }
+        if (what < 0) {
+            at_bad_line("unknown wait", n >= 3 ? tok[2] : tok[0]);
+        } else {
+            at_add_step(at_step_time(tok[1]), AT_STEP_WAIT, what, n >= 4 ? atoi(tok[3]) : 20000);
+        }
+        return true;
     }
     // screen <ms>: what the monitor shows (at_dump_presented) -- `shot` cannot see a picture that never reached it.
     if (screen && n >= 2) {
@@ -722,6 +772,10 @@ static bool at_parse(const char* path)
             at_reaction = (float)atof(tok[1]);
         } else if (strcmp(tok[0], "provoke") == 0) {
             at_provoke = true;
+        } else if (strcmp(tok[0], "cfg") == 0 && n >= 3 && at_cfg_count < AT_MAX_CFG) {
+            SDL_strlcpy(at_cfg_key[at_cfg_count], tok[1], sizeof(at_cfg_key[0]));
+            SDL_strlcpy(at_cfg_value[at_cfg_count], tok[2], sizeof(at_cfg_value[0]));
+            at_cfg_count++;
         } else if (strcmp(tok[0], "attack") == 0 && n >= 3 && at_attack_count < AT_MAX_ATTACKS) {
             at_attack_team[at_attack_count][0] = atoi(tok[1]);
             at_attack_team[at_attack_count][1] = atoi(tok[2]);
@@ -1023,6 +1077,27 @@ static void at_wield(Object* critter, int pid, int hand)
 
 static void at_tl_start();
 
+// Turn-based (MODS "Combat"): an ORIGINAL fight starts the way a script's attack() starts one outside a
+// fight (op_attack_setup): the attackers are ENGAGING, and one asks for combat at the dude.
+// scripts_check_state opens it on the main loop's first frame -- that one first, then the dude
+// (combat_sequence_init); ENGAGING survives combat_begin, so the others join at the end of round 1.
+static void at_tb_request(Object* attacker, int engaging, const char* why)
+{
+    STRUCT_664980 attack;
+    memset(&attack, 0, sizeof(attack));
+    attack.attacker = attacker;
+    attack.defender = obj_dude;
+    attack.actionPointsBonus = 0;
+    attack.accuracyBonus = 0;
+    attack.damageBonus = 0;
+    attack.minDamage = 0;
+    attack.maxDamage = INT_MAX;
+    attack.field_1C = 0;
+    scripts_request_combat(&attack);
+    trace_event(TRACE_FLOW, "autotest", "tb-request atk=%d atkPid=%d def=%d engaging=%d why=%s", attacker->id,
+        attacker->pid, obj_dude->id, engaging, why);
+}
+
 void autotest_setup_world()
 {
     if (!at_active || obj_dude == NULL) {
@@ -1212,6 +1287,7 @@ void autotest_setup_world()
         }
         if (sp->hostile) {
             // As a script's "attack the player" does: hostile, but it still has to perceive you.
+            // (Turn-based: combat_rt_notify_attack does nothing there; see at_tb_request below.)
             combat_rt_notify_attack(critter, obj_dude);
         }
         if (sp->dead) {
@@ -1222,22 +1298,62 @@ void autotest_setup_world()
             critter->data.critter.hp);
     }
 
+    // Turn-based: the hostile spawns open the original fight (at_tb_request), the first one at the dude.
+    Object* tbAttacker = NULL;
+    int tbEngaging = 0;
+    if (combat_rt_turn_based()) {
+        for (int i = 0; i < at_spawn_count; i++) {
+            Object* c = at_spawns[i].obj;
+            if (c == NULL || !at_spawns[i].hostile || critter_is_dead(c)) {
+                continue;
+            }
+            c->data.critter.combat.maneuver |= CRITTER_MANEUVER_ENGAGING;
+            tbEngaging++;
+            if (tbAttacker == NULL) {
+                tbAttacker = c;
+            }
+        }
+    }
+
     if (at_provoke) {
         Object** list = NULL;
         int count = obj_create_list(-1, elevation, OBJ_TYPE_CRITTER, &list);
         int provoked = 0;
+        Object* nearest = NULL;
         for (int i = 0; i < count; i++) {
             Object* c = list[i];
             if (c == obj_dude || critter_is_dead(c)) {
                 continue;
             }
             combat_rt_notify_attack(c, obj_dude);
+            if (combat_rt_turn_based()) {
+                if ((c->data.critter.combat.maneuver & CRITTER_MANEUVER_ENGAGING) == 0) {
+                    c->data.critter.combat.maneuver |= CRITTER_MANEUVER_ENGAGING;
+                    tbEngaging++;
+                }
+                if (nearest == NULL || obj_dist(c, obj_dude) < obj_dist(nearest, obj_dude)) {
+                    nearest = c;
+                }
+            }
             provoked++;
         }
         if (list != NULL) {
             obj_delete_list(list);
         }
+        // ...the nearest provoked one asks, unless a hostile spawn already does.
+        if (tbAttacker == NULL) {
+            tbAttacker = nearest;
+        }
         trace_event(TRACE_FLOW, "autotest", "provoked %d critters", provoked);
+    }
+
+    if (tbAttacker != NULL) {
+        at_tb_request(tbAttacker, tbEngaging, at_provoke ? "provoke" : "hostile");
+    }
+
+    // The scripted NPC-vs-NPC orders are realtime's (engine_target); Turn-based has no such hook yet.
+    if (at_attack_count > 0 && combat_rt_turn_based()) {
+        trace_event(TRACE_WARN, "autotest", "`attack` lines are realtime-only -- ignored in Turn-based");
     }
 
     // The scripted orders: each attacker at the nearest of the other team, through the hook a script's
@@ -1276,8 +1392,16 @@ void autotest_setup_world()
         trace_event(TRACE_WARN, "autotest", "the `at` plan is ignored -- the timeline owns the pad");
     }
 
-    trace_event(TRACE_FLOW, "autotest", "start scenario=%s file=%s map=%s seed=%d duration=%.0f dude=%d spawns=%d pad=%d steps=%d",
-        at_name, at_file, at_map_name, at_seed, at_duration, obj_dude->tile, at_spawn_count, at_joy_index, at_step_count);
+    // What each `cfg` line became (the command line run.js built from it), and which combat mode runs.
+    for (int i = 0; i < at_cfg_count; i++) {
+        char* now = NULL;
+        config_get_string(&game_config, GAME_CONFIG_PREFERENCES_KEY, at_cfg_key[i], &now);
+        trace_event(TRACE_FLOW, "autotest", "cfg %s=%s now=%s", at_cfg_key[i], at_cfg_value[i], now != NULL ? now : "(none)");
+    }
+
+    trace_event(TRACE_FLOW, "autotest", "start scenario=%s file=%s map=%s seed=%d duration=%.0f dude=%d spawns=%d pad=%d steps=%d combat=%s",
+        at_name, at_file, at_map_name, at_seed, at_duration, obj_dude->tile, at_spawn_count, at_joy_index, at_step_count,
+        combat_rt_enabled() ? "rt" : "tb");
 
     if (at_step_count > 0) {
         at_tl_start();
@@ -1493,6 +1617,26 @@ static void at_tl_watch_modal(int wall)
     autotest_finish();
 }
 
+// Is the game where a `wait` step waits for it to be (AT_WAIT_*)? `serial`: the dude's input loop now.
+static bool at_wait_met(int what, int* serial)
+{
+    bool open = combat_tb_dude_input_open(serial);
+    bool free = obj_dude != NULL && anim_busy(obj_dude) == 0 && intface_is_enabled();
+    switch (what) {
+    case AT_WAIT_TURN:
+        return open && *serial > at_tl_turn_serial && free;
+    case AT_WAIT_READY:
+        return open && free;
+    case AT_WAIT_ENEMY:
+        return isInCombat() && !open;
+    case AT_WAIT_COMBAT:
+        return isInCombat();
+    case AT_WAIT_PEACE:
+        return !isInCombat();
+    }
+    return true;
+}
+
 // The GNW background process: every get_input() of every loop runs it, the world's and each screen's.
 static void at_tl_bk()
 {
@@ -1518,7 +1662,9 @@ static void at_tl_bk()
             break;
         case AT_STEP_SCREEN:
             at_dump_presented();
-            trace_event(TRACE_FLOW, "autotest", "screen t=%d", t);
+            // Where the view and the dude stood: a follow camera keeps the two on one tile.
+            trace_event(TRACE_FLOW, "autotest", "screen t=%d view=%d dude=%d", t, tile_center_tile,
+                obj_dude != NULL ? obj_dude->tile : -1);
             break;
         case AT_STEP_MOUSE:
             at_mouse_dx += st->index;
@@ -1581,6 +1727,33 @@ static void at_tl_bk()
             int rc = who != NULL ? action_talk_to(obj_dude, who) : -1;
             trace_event(TRACE_FLOW, "autotest", "talk t=%d pid=%d id=%d dist=%d rc=%d", t, st->index,
                 who != NULL ? who->id : -1, who != NULL ? obj_dist(obj_dude, who) : -1, rc);
+            break;
+        }
+        case AT_STEP_WAIT: {
+            if (at_tl_wait_since < 0) {
+                at_tl_wait_since = wall;
+            }
+            int serial = 0;
+            bool met = at_wait_met(st->index, &serial);
+            if (!met && wall - at_tl_wait_since < st->value) {
+                return; // the timeline stands still
+            }
+            if (met) {
+                if (st->index == AT_WAIT_TURN) {
+                    at_tl_turn_serial = serial;
+                }
+                trace_event(TRACE_FLOW, "autotest", "waited for=%s t=%d waited=%d serial=%d ap=%d free=%d hp=%d",
+                    at_wait_names[st->index], st->ms, wall - at_tl_wait_since, serial,
+                    obj_dude != NULL ? obj_dude->data.critter.combat.ap : -1, combat_free_move,
+                    obj_dude != NULL ? critter_get_hits(obj_dude) : -1);
+            } else {
+                trace_event(TRACE_WARN, "autotest", "wait-timeout for=%s t=%d after=%d", at_wait_names[st->index],
+                    st->ms, wall - at_tl_wait_since);
+            }
+            // From here on the timeline counts from this moment, as after an `open`.
+            at_tl_shift = wall - st->ms;
+            t = wall - at_tl_shift;
+            at_tl_wait_since = -1;
             break;
         }
         }

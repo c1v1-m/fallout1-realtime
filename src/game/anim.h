@@ -249,6 +249,8 @@ void anim_set_weapon_swap_stat_factor(float factor);
 // run animation so it keeps walking without restarting the frame cycle. Returns
 // 0 on success or a negative reason code (see definition in anim.cc).
 int anim_extend_move(Object* obj, int rotation, int count);
+// The walk ends after the step in progress (the queued steps dropped): the Turn-based stick's release.
+int anim_move_truncate(Object* obj);
 int anim_move_pending_steps(Object* obj);
 int anim_move_repoint(Object* obj, const int* rots, int count, int* newDest);
 void anim_move_speed(Object* object, int anim, float* tilesPerSec, float* framesPerSec);

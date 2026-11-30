@@ -1,0 +1,50 @@
+# MODS "Combat" (row 0, 2026-11-25) in a TURN-BASED run (this run's realtime_combat=0 comes from the command line):
+# the row shows the mode the next load or new game will run -- Turn-based here -- and RB / LB switch it, each switch
+# saying it takes effect at a load or a new game. MODS opens on Travel speed under it (2026-11-26): the RB / LB right
+# after opening is Travel speed's, as it was before the Combat row, and never touches the mode (Normal -> Brisk ->
+# Normal, so the cfg keeps its value); one UP reaches Combat. Closing MODS saves the whole config, and the run-only 0
+# must NOT reach fallout.cfg: the file keeps what it had ([FLOW/cfg-save] held ...). RB then LB leaves the row as the
+# run began, so the save is the protected one. `screen` = the presented frame.
+#   1 MODS open: the highlight on Travel speed, Combat  Turn-based above it
+#   2 after UP, RB: Realtime, its help line      3 after LB: Turn-based again
+name tb-mods-combat
+map DESERT1.MAP
+seed 1
+duration 19
+cfg realtime_combat 0
+dude tile 20100 rot 2
+
+# START tapped: the pause menu, SAVE -> LOAD -> PREFERENCES, A opens it
+open 1000 options
+tap 2200 DOWN
+tap 2700 DOWN
+tap 3200 A
+# X opens MODS from Preferences, its highlight on Travel speed
+tap 4600 X
+screen 5600
+# the habit: RB / LB at once -- Travel speed's, not the mode's
+tap 6200 RB
+tap 6800 LB
+# UP onto Combat, RB, LB
+tap 7600 UP
+tap 8200 RB
+screen 9200
+tap 9800 LB
+screen 10800
+# B closes MODS (the save), B cancels Preferences, B shuts the pause menu
+tap 11600 B
+tap 12800 B
+tap 14000 B
+note 16000 the world should be back
+
+expect autotest\] start .*combat=tb
+expect \[FLOW/mods-open\] by=x
+expect \[FLOW/mods-set\] row=combat value=realtime
+expect \[FLOW/mods-set\] row=combat value=turn-based
+# only the two presses on the Combat row switched it: the RB / LB right after opening were Travel speed's
+expect-count 2 \[FLOW/mods-set\] row=combat
+# the file keeps its own value; this run's 0 stays out of it
+expect \[FLOW/cfg-save\] held realtime_combat:run=0:file=
+expect-not \[FLOW/cfg-save\] held realtime_combat:run=0:file=0
+expect-count 3 autotest\] screen t=
+expect \[FLOW/autotest\] end why=time .* modal=-1

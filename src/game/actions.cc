@@ -1499,8 +1499,12 @@ static int action_ranged(Attack* attack, int anim)
 
                     // For combat_rt: the blast goes off the moment this projectile wears that
                     // art, which is when the attack commits (`landed` in its resolve loop).
-                    action_rt_explosive_projectile = projectile;
-                    action_rt_explosion_fid = fl->explosionFid;
+                    // Realtime only, like the two below: nothing takes it in Turn-based, and a pointer
+                    // left here outlives the projectile's erase.
+                    if (combat_rt_enabled()) {
+                        action_rt_explosive_projectile = projectile;
+                        action_rt_explosion_fid = fl->explosionFid;
+                    }
                 } else if (fl->thrown && !fl->eraseAtEnd && combat_rt_enabled()) {
                     // ⚠️ A THROWN KNIFE OR ROCK HITS WHEN IT ARRIVES TOO (2026-10-16). It used to
                     // commit when the throw POSE ended, which was after the landing only while the

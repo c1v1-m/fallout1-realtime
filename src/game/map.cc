@@ -1028,8 +1028,26 @@ int map_load_file(DB_FILE* stream)
         // had been fighting when the map was left came back with the cid (1) sitting in the low half of
         // the 8-byte pointer and zeros above it: whoHitMe = 0x1, and the next obj_save read 0x1->cid.
         // Who hit whom is re-established by the next fight, so clearing it always is safe.
-        if ((map_data.flags & 1) == 0 || combat_rt_enabled()) {
+        //
+        // ⚠️ TURN-BASED (MODS "Combat") READS MAPS REALTIME WROTE: a map left in realtime keeps every
+        // fighter's cid, and the original's skip would bring that garbage pointer straight back. Only a
+        // savegame load needs the cids (combat_load relinks a mid-fight save and clears the rest); a map
+        // walked into never does -- the original's combat_over had cleared whoHitMe before any exit.
+        if ((map_data.flags & 1) == 0 || combat_rt_enabled() || !isLoadingGame()) {
             map_fix_critter_combat_data();
+        }
+
+        // ...and the ENGAGING and damageLastTurn a realtime fight left on a critter of a map walked into
+        // in Turn-based (a load: combat_load). combat_begin keeps the one and combatai_want_to_join counts
+        // both, so that critter would join the first original fight here and refuse every END COMBAT;
+        // the original's combat_over had cleared them before any exit. Realtime reads them as its own.
+        if (combat_rt_turn_based() && !isLoadingGame()) {
+            for (Object* critter = obj_find_first(); critter != NULL; critter = obj_find_next()) {
+                if (critter->pid != -1 && PID_TYPE(critter->pid) == OBJ_TYPE_CRITTER) {
+                    critter->data.critter.combat.maneuver &= ~CRITTER_MANEUVER_ENGAGING;
+                    critter->data.critter.combat.damageLastTurn = 0;
+                }
+            }
         }
 
         error = "Error setting map elevation";

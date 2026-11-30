@@ -11,6 +11,7 @@
 #include "game/automap.h"
 #include "game/bmpdlog.h"
 #include "game/combat.h"
+#include "game/combat_rt.h"
 #include "game/config.h"
 #include "game/critter.h"
 #include "game/cycle.h"
@@ -2229,10 +2230,15 @@ bool pipboy_controls_row(int index, char* button, size_t buttonSize, char* actio
         }
     }
     if (entry->action != NULL) {
+        // MODS "Combat" Turn-based: the same hold ends his turn, and the fight when the original's END COMBAT would.
+        const char* actionText = entry->action;
+        if (strcmp(actionText, "End combat") == 0 && combat_rt_turn_based()) {
+            actionText = "End turn";
+        }
         if (deck) {
-            ctrl_deck_names(entry->action, action, actionSize);
+            ctrl_deck_names(actionText, action, actionSize);
         } else {
-            snprintf(action, actionSize, "%s", entry->action);
+            snprintf(action, actionSize, "%s", actionText);
         }
     }
     return true;

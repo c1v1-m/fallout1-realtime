@@ -1,0 +1,40 @@
+# TURN-BASED, OUT OF A FIGHT (MODS "Combat" Turn-based, 2026-11-24): the world layer is the same as in realtime. On
+# the Hub downtown pavement outside the FLC (screen-exit-wheel's spot) the left stick walks the dude down the street
+# and the follow camera keeps him in the middle (`screen` traces view= and dude=, the view's centre tile and his);
+# then the BACK hold opens the EXITS wheel and B closes it with no run. No fight starts. `screen` = the presented frame.
+#   1 before the walk      2 after it, the view on him again      3 the EXITS wheel open
+name tb-world
+map HUBDWNTN.MAP
+seed 1
+duration 14
+cfg realtime_combat 0
+dude tile 23519 rot 0
+cleararea 40
+
+screen 1500
+note 1800 stick-down-right
+axis 2000 LX 23000
+axis 2000 LY 23000
+axis 3300 LX 0
+axis 3300 LY 0
+screen 4300
+
+note 4600 hold-back-then-b
+pad 5000 BACK 1
+screen 5800
+tap 6200 B
+pad 6600 BACK 0
+note 9000 the-world-again
+
+expect autotest\] start .*combat=tb
+expect \[FLOW/combat-mode\] mode=turn-based .*why=new-game
+expect \[INPUT/stick\]
+# the camera on the dude at every shot, and one of them after he walked off his first tile
+expect-count 3 autotest\] screen t=\d+ view=(\d+) dude=\1\b
+expect autotest\] screen t=\d+ view=(?!23519\b)(\d+) dude=\1\b
+expect exit-wheel\] places=[2-9] open=1
+expect exit-wheel-closed\] why=b
+expect-not autotest\] modal .*inv=1
+expect-not \[COMBAT/tb-begin\]
+expect-not \[FLOW/combat-enter\]
+expect \[FLOW/autotest\] end why=time .* modal=-1

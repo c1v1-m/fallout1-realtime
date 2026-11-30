@@ -1,0 +1,34 @@
+# TURN-BASED: THE RIGHT HOLD ENDS THE FIGHT WHEN THE ORIGINAL'S END COMBAT WOULD (MODS "Combat" Turn-based, D6,
+# 2026-11-26). Not only when the foes are dead or running: combat_end lets the dude go past a foe that cannot see him,
+# has no danger in sight, or spent its turn doing nothing (combatai_want_to_stop), and the pad asks that same question
+# (combat_tb_foe_fighting_on, from his turn's pump). A knife raider spawned hostile far south opens an original fight
+# and walks at him; he sneaks (Sneak 300), so after its first walk the raider still cannot perceive him. On his first
+# turn the Right hold is END COMBAT (Enter), and the original ends the fight -- as the END COMBAT button would.
+name tb-pad-endcombat-far
+map DESERT1.MAP
+seed 1
+duration 40
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude skill sneak 300
+dude sneak
+
+spawn 16777291 27100 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +300 hold-right
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 peace 15000
+note +1000 end
+
+expect autotest\] start .*combat=tb
+expect \[COMBAT/tb-turn-end\] round=1 who=NPC .*pid=16777291 .*why=ai
+expect \[INPUT/tb-pad\] Right-hold -> end-combat ap=8
+expect-not \[INPUT/tb-pad\] Right-hold -> end-turn
+expect \[COMBAT/tb-turn-end\] round=1 who=DUDE .*why=end-combat
+expect \[COMBAT/tb-end\] why=end-combat
+expect-not WARN/autotest\] wait-timeout

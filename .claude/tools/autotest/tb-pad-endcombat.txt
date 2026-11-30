@@ -1,0 +1,38 @@
+# TURN-BASED: THE RIGHT HOLD IS END COMBAT ONCE NOBODY IS LEFT (MODS "Combat" Turn-based, D6, 2026-11-25). A knife
+# raider with 1 hit point spawned hostile opens an original fight and, on its first turn, runs (its AI flees that low).
+# On the dude's turn nobody in the fight fights on (combat_tb_foe_fighting_on: the only one is fleeing), so
+# the D-pad Right hold presses the original's END COMBAT (Enter) and the original decides: combat_end lets him go and
+# the fight is over ([COMBAT/tb-end] why=end-combat) -- the curtains close, the strip goes dark. `screen` = the
+# presented frame.
+#   1 his turn, the raider gone off: the END TURN / END COMBAT box open   2 after the Right hold: the fight over
+name tb-pad-endcombat
+map DESERT1.MAP
+seed 1
+duration 40
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+
+spawn 16777291 20500 rot 5 wield 4 hostile hp 1
+
+wait 0 turn 30000
+screen +300
+note +200 hold-right
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 peace 15000
+screen +1500
+note +500 end
+
+expect autotest\] start .*combat=tb
+expect \[COMBAT/tb-turn-end\] round=1 who=NPC .*pid=16777291 .*hp=1 .*why=ai
+expect \[INPUT/tb-pad\] Right-hold -> end-combat ap=8
+expect-not \[INPUT/tb-pad\] Right-hold -> end-turn
+expect \[COMBAT/tb-turn-end\] round=1 who=DUDE .*why=end-combat
+expect \[COMBAT/tb-end\] why=end-combat
+# the strip dark again after the fight (combat_over's 0, 0): as at the start, and once more
+expect-count 2 \[STATE/tb-ap\] ap=0 free=0
+expect-count 2 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout

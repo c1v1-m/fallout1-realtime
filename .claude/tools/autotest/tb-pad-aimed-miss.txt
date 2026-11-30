@@ -1,0 +1,35 @@
+# TURN-BASED: R3'S CALLED SHOT IS PRICED AIMED, A MISS TOO (MODS "Combat" Turn-based, D6, 2026-11-25). The original prices
+# a shot that ends on the torso -- every miss does, and a torso pick -- by the weapon slot's own aiming flag
+# (combat_attack), so with the slot on single an R3 shot that missed was charged as an unaimed one. With Small Guns 1
+# the head shot all but surely misses: it still costs the pistol's 5 + 1 (combat_tb_force_aim), as an AIMED slot's
+# would in the original. `screen` = the presented frame.
+name tb-pad-aimed-miss
+map DESERT1.MAP
+seed 1
+duration 40
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude skill small_guns 1
+dude wield 8
+dude item 29 24
+
+spawn 16777291 20500 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+axis +200 LT 32767
+tap +500 R3 150
+tap +900 A
+wait +100 ready 8000
+axis +200 LT -32768
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+note +1500 end
+
+expect autotest\] start .*combat=tb
+expect autotest\] modal win=.* size=424x309
+expect \[COMBAT/tb-attack\] who=DUDE .*->pid=16777291 weapon=8 .*ap=6 left=2 rc=0
+expect-not \[COMBAT/tb-attack\] who=DUDE .*ap=5
+expect-not WARN/autotest\] wait-timeout

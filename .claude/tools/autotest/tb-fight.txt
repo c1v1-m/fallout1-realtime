@@ -1,0 +1,52 @@
+# TURN-BASED FIGHT (MODS "Combat" Turn-based, 2026-11-25): a hostile raider with a knife spawned next to the dude opens
+# an ORIGINAL fight the way a script's attack() does (ENGAGING + one combat request, autotest at_tb_request): the
+# curtains open, he takes the first turn and stabs, then it is the dude's turn -- AG 6 = 8 AP, green on the strip --
+# which a keyboard Space ('key 32', the END TURN button's code) ends; the raider's turn shows the red strip, then the
+# dude's next turn has his 8 AP back. PE 1 (Sequence 2) keeps the raider first in every round: from round 2 the
+# original sorts the turns by Sequence (combat_sequence). The dude never attacks. The bot and autotest_tick do not
+# run inside the fight: this is a timeline (key/screen steps run from a bk process, inside the fight's loops too).
+# `screen` = the presented frame.
+#   1 his first turn: curtains open, green lights, 8 green bulbs   2 the raider's 2nd turn: red lights, all 10 bulbs
+#   red   3 his 2nd turn: green again, 8 bulbs
+name tb-fight
+map DESERT1.MAP
+seed 1
+duration 22
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude wield 8
+dude item 29 12
+
+spawn 16777291 20300 rot 5 wield 4 hostile
+
+note 500 the-fight-opens
+screen 6000
+key 7000 32
+screen 10000
+screen 16000
+note 21000 end
+
+expect autotest\] start .*combat=tb
+expect autotest\] tb-request atk=\d+ atkPid=16777291 def=\d+ engaging=1 why=hostile
+expect \[COMBAT/tb-begin\] resume=0 atk=\d+ atkPid=16777291 .*first=16777291
+expect \[COMBAT/tb-turn\] round=1 who=NPC .*pid=16777291 .*lost=0
+expect \[COMBAT/tb-attack\] who=NPC .*->pid=16777216 .*rc=0
+# the stab lands through the original commit (combat_anim_finished)
+expect \[COMBAT/hit\] att=\d+ attPid=16777291 def=18000
+expect \[COMBAT/tb-turn\] round=1 who=DUDE .*ap=8 free=0
+expect \[COMBAT/tb-turn-end\] round=1 who=DUDE .*ap=8 .*why=space
+expect \[COMBAT/tb-turn\] round=2 who=NPC .*pid=16777291
+expect \[COMBAT/tb-turn\] round=2 who=DUDE .*ap=8 free=0
+# the original strip: his 8 green on his turn, all red (-1) once it is over
+expect-count >=2 \[STATE/tb-ap\] ap=8 free=0 turn=DUDE
+expect \[STATE/tb-ap\] ap=-1 free=-1 turn=
+expect-count 3 autotest\] screen t=
+# nothing of the realtime fight runs
+expect-not \[FLOW/combat-enter\]
+expect-not \[FLOW/intent\]
+expect-not \[COMBAT/attack\]
+expect-not \[ACTION/move-blocked\]
+expect-not \[COMBAT/tb-end\]

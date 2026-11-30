@@ -38,6 +38,22 @@ void combat_end();
 void combat_display_cant_end_message();
 void combat_turn_run();
 void combat_end_turn();
+// MODS "Combat" Turn-based, for the pad and the self-played tests: the dude's input loop is open (his turn,
+// combat_input) -- `serial` counts those loops, so a test can wait for the next one.
+bool combat_tb_dude_input_open(int* serial);
+// END COMBAT was accepted this turn (combat_end set COMBAT_STATE_0x08): the pad's fallback to END TURN asks.
+bool combat_tb_end_pending();
+// The critter is one of the fight's active combatants (combat_list's first list_com).
+bool combat_tb_in_fight(Object* critter);
+// The first foe in the fight who will not stop by combat_end's own test (combatai_want_to_stop), NULL when END
+// COMBAT gets past every one (the pad's Hold Right: END TURN, else END COMBAT). Runs no script, but pumps
+// process_bk as that test does: not from the pad's mouse hook.
+Object* combat_tb_foe_fighting_on();
+// The pad's R3: one called shot at `target` through the original called-shot window (opening on
+// `initialLocation`), at the aimed price, whatever mode the weapon slot shows; out of a fight it opens one,
+// and the opening attack is the called shot. Returns the location attacked, -2 for a fight opened, -1 when
+// nothing was done (refused, cancelled).
+int combat_tb_called_shot(Object* target, int initialLocation);
 void combat(STRUCT_664980* attack);
 void combat_ctd_init(Attack* attack, Object* attacker, Object* defender, int hitMode, int hitLocation);
 int combat_attack(Object* a1, Object* a2, int hitMode, int location);

@@ -1,0 +1,69 @@
+# TURN-BASED: THE LEFT STICK WALKS AT THE ORIGINAL'S PRICE (MODS "Combat" Turn-based, D6, 2026-11-25). A knife raider
+# spawned hostile 12 rows south opens an original fight and walks at the dude; PE 1 keeps him first. On the dude's
+# first turn the stick is held up: he walks hex by hex, every hex 1 AP (AG 6 = 8 AP, [ACTION/tb-step]), and the walk
+# ends on the hex that spends his last point -- the stick still held -- and so does his turn (ap-out). A stick held
+# from that turn is let go before his next one counts (the original's kb_clear). On his second turn a short push
+# walks a hex or two and stops on a hex centre when the stick is let go; the strip shows the AP left; the D-pad Right
+# hold ends the turn (the raider is still up, so END TURN, not END COMBAT). On his third X is held: he runs, every hex
+# the same 1 AP. `wait` lines time the presses from the turn they belong to (autotest.cc AT_STEP_WAIT). `screen` = the
+# presented frame.
+#   1 his second turn after the short walk: the AP strip with what is left
+name tb-pad-walk
+map DESERT1.MAP
+seed 1
+duration 75
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+
+spawn 16777291 22500 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 turn-1-walk-up
+axis +200 LY -32000
+wait +0 enemy 20000
+axis +0 LY 0
+
+wait +0 turn 40000
+note +100 turn-2-short-walk
+axis +200 LY -32000
+axis +550 LY 0
+wait +100 ready 5000
+screen +400
+note +100 hold-right
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+
+wait +0 turn 40000
+note +100 turn-3-run
+pad +200 X 1
+axis +300 LY -32000
+axis +700 LY 0
+pad +100 X 0
+wait +300 ready 5000
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+note +1500 end
+
+expect autotest\] start .*combat=tb
+expect \[INPUT/tb-pad\] stick -> walk dir=\d hexes=2 run=0 ap=8 free=0
+# every hex 1 AP, down to the last one: the walk stops ON it, with the stick still held
+expect-count >=8 \[ACTION/tb-step\] tile=\d+ cost=1 ap=
+expect \[ACTION/tb-step\] tile=\d+ cost=1 ap=0 free=0 stop=1
+expect-not \[ACTION/tb-step\] .*ap=-
+expect \[COMBAT/tb-turn-end\] round=1 who=DUDE .*ap=0 free=0 .*why=ap-out
+# his second turn: a short walk, his AP back first
+expect \[COMBAT/tb-turn\] round=2 who=DUDE .*ap=8 free=0
+expect \[INPUT/tb-pad\] stick -> stop .*why=released
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=[4-7] free=0
+expect \[COMBAT/tb-turn-end\] round=2 who=DUDE .*ap=[4-7] .*why=space
+# his third turn: X held runs, at the very same price a hex
+expect \[INPUT/tb-pad\] stick -> walk dir=\d hexes=2 run=1 ap=8
+expect \[COMBAT/tb-turn-end\] round=3 who=DUDE .*ap=[3-7] .*why=space
+expect-count 1 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout
+expect-not \[FLOW/intent\]
+expect-not \[ACTION/move-blocked\]

@@ -97,6 +97,9 @@ namespace fallout {
 // Bullets, bolts and balls FLY and a sidestep makes them miss (combat_rt.cc, rt_projectiles; his design,
 // 2026-10-18). 1 = on (his pick), 0 = vanilla: a shot hits or misses the moment it is fired.
 #define GAME_CONFIG_PROJECTILES_KEY "projectiles"
+// MODS "Combat" (combat_rt.cc, rt_realtime): 1 = Realtime (the default, his setting), 0 = Turn-based -- the
+// original game's fights, with every other thing this build added kept. Applied at the next load or new game.
+#define GAME_CONFIG_REALTIME_COMBAT_KEY "realtime_combat"
 // MODS "Blast ring" (combat_rt.cc, rt_blast_ring): a ring of red dots at a grenade's or a rocket's blast radius round
 // where a held quick throw would land, round the LT-locked target with a launcher or a grenade in the hand, and
 // round where each one in the air goes off. 1 = only with the Awareness perk (his call, 2026-11-08, the default),

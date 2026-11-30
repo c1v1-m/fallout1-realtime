@@ -1,0 +1,43 @@
+# TURN-BASED: RT ON SOMEONE OUT OF A FIGHT STARTS ONE, THE ORIGINAL WAY (MODS "Combat" Turn-based, D6, 2026-11-25). A
+# knife raider stands two rows south -- NOT hostile, so no fight opens by itself (team 1, nobody asked for one). Out of
+# the fight the dude (AG 6 = 8 AP, a 10mm pistol) holds LT: the lock takes the raider in front (a fresh aim may take
+# anyone on another team -- that is how you start a fight on purpose), the original's attack cursor and chance on him.
+# One RT press is the original's click on him: combat_attack_this -> combat(), the dude first, and his first turn
+# opens with that very shot ([COMBAT/tb-begin] atk = the dude, then his [COMBAT/tb-attack] at the pistol's 5 AP).
+# `screen` = the presented frame.
+#   1 out of the fight, LT held: the lock on the raider   2 the fight his RT opened, after his opening shot
+name tb-pad-start
+map DESERT1.MAP
+seed 1
+duration 40
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude hp 300
+dude skill small_guns 150
+dude wield 8
+dude item 29 24
+
+spawn 16777291 20500 rot 5 wield 4 team 1
+
+note 1500 lock-out-of-the-fight
+axis 1700 LT 32767
+screen 2400
+axis 2700 RT 32767
+axis 2850 RT -32768
+wait 2900 turn 20000
+screen +1500
+axis +200 LT -32768
+note +2000 end
+
+expect autotest\] start .*combat=tb
+expect-not autotest\] tb-request
+expect \[INPUT/tb-pad\] LT -> lock target=\d+ pid=16777291 ok=1 .*fight=0
+expect \[INPUT/tb-pad\] RT -> attack target=\d+ pid=16777291 ok=1 why=lock .*fight=0
+# the original's own way in: the dude opens the fight, and its first turn is his, with the shot he asked for
+expect \[COMBAT/tb-begin\] resume=0 atk=18000 atkPid=16777216 def=\d+ defPid=16777291 .*first=16777216
+expect \[COMBAT/tb-turn\] round=1 who=DUDE .*ap=8
+expect \[COMBAT/tb-attack\] who=DUDE .*->pid=16777291 weapon=8 .*ap=5 left=3 rc=0
+expect-count 2 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout
+expect-not \[FLOW/intent\]
