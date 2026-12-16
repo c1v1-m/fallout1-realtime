@@ -13,6 +13,8 @@
 #include "game/combat.h"
 #include "game/combat_rt.h"
 #include "game/config.h"
+#include "game/display.h"
+#include "game/game_trace.h"
 #include "game/critter.h"
 #include "game/cycle.h"
 #include "game/game.h"
@@ -452,12 +454,13 @@ static PipboyRenderProc* PipFnctn[5] = {
 // then, when the first cut said "X Reload" and kept three more pages: "TY CONTROLS MAJÍ BÝT JEN JEDNY A
 // TO CONTROLS NIC VÍC ... LT+Y JE ZMĚNA MODU A LT+X JE RELOAD". So: one archive entry, his words,
 // LT + X for the reload (X's tap reloads with or without LT; he wants it written as the combo). BACK,
-// START and the quick save hold were his additions or the only way to those screens. No drawn pad, no
-// SCREENS / MENUS / KEYBOARD pages (git history has them). On a Steam Deck the names are spelled the
-// Deck's way on the way out (ctrl_deck_names).
+// START and the quick save hold were his additions or the only way to those screens; B + stick, the dodge, came
+// with it from Fallout 2 (his „postav úskok“ there, „Yes, port it“ here, 2026-12-02) -- a pad action nobody can
+// find is a missing one. No drawn pad, no SCREENS / MENUS / KEYBOARD pages (git history has them). On a Steam
+// Deck the names are spelled the Deck's way on the way out (ctrl_deck_names).
 static const PipboyControl ctrl_lines[] = {
     { "Left stick", "Walk" },
-    { "Right stick", "Look, aim" },
+    { "Right stick", "Look, aim, cursor" },
     { "D-pad", "Next action, scroll" },
     { "Hold Up", "Pip-Boy" },
     { "Hold Down", "Character" },
@@ -473,11 +476,14 @@ static const PipboyControl ctrl_lines[] = {
     { "A", "Confirm, action" },
     { "B", "Cancel" },
     { "B hold", "Drugs, items" },
+    { "B + stick", "Dodge" },
     { "X hold", "Run" },
     { "Y", "Swap hands" },
     { "Y hold", "Weapons, ammo" },
     { "LT + X", "Reload" },
     { "LT + Y", "Firing mode" },
+    { "LT + D-pad", "Squad orders" },
+    { "LT + A", "Squad command" },
     { NULL, NULL },
     { "BACK", "Inventory" },
     { "BACK hold", "Run to exit" }, // the run to an exit had no line here, though F1 has it (2026-11-19, with F2's list)
@@ -1283,6 +1289,74 @@ unsigned int pipboy_quest_state_hash()
         }
     }
     return h;
+}
+
+// THE QUEST LINE (2026-12-15, his pick from the ideas list): when a quest appears in the Pip-Boy or is crossed off, the
+// message bar says so with the Pip-Boy's own words -- "Quest: ..." or "Done: ...". The state per quest is the Pip-Boy's:
+// 0 not shown, 1 open, 2+ crossed off (the water chip as ListStatLines reads it). Its own copy of pipboy.msg, loaded the
+// first time it is wanted, because the Pip-Boy's own is loaded only while the Pip-Boy is open.
+static signed char pip_quest_seen[QUEST_LOCATION_COUNT][QUEST_PER_LOCATION_COUNT];
+static bool pip_quest_seeded = false;
+static int pip_quest_line = -1;
+
+bool pipboy_get_quest_line()
+{
+    if (pip_quest_line == -1) {
+        int v = 1;
+        config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "quest_line", &v);
+        pip_quest_line = v != 0 ? 1 : 0;
+    }
+    return pip_quest_line != 0;
+}
+
+void pipboy_set_quest_line(bool on)
+{
+    pip_quest_line = on ? 1 : 0;
+}
+
+static int pip_quest_class(int location, int quest)
+{
+    int gvar = sthreads[location][quest];
+    if (gvar <= 0 || gvar >= num_game_global_vars) {
+        return 0;
+    }
+    int value = game_global_vars[gvar];
+    if (gvar == GVAR_FIND_WATER_CHIP) {
+        return value > 1 ? 2 : 1;
+    }
+    return value <= 0 ? 0 : (value == 1 ? 1 : 2);
+}
+
+void pipboy_quest_announce(bool seed)
+{
+    if (game_global_vars == NULL || num_game_global_vars <= 0) {
+        return;
+    }
+    static MessageList questText;
+    static bool questTextLoaded = false;
+    bool tell = !seed && pip_quest_seeded && pipboy_get_quest_line();
+    if (tell && !questTextLoaded) {
+        char path[COMPAT_MAX_PATH];
+        snprintf(path, sizeof(path), "%s%s", msg_path, "pipboy.msg");
+        questTextLoaded = message_init(&questText) && message_load(&questText, path);
+    }
+    for (int location = 0; location < QUEST_LOCATION_COUNT; location++) {
+        for (int quest = 0; quest < QUEST_PER_LOCATION_COUNT; quest++) {
+            int now = pip_quest_class(location, quest);
+            int was = pip_quest_seen[location][quest];
+            pip_quest_seen[location][quest] = (signed char)now;
+            if (!tell || now == was || now == 0 || !questTextLoaded) {
+                continue;
+            }
+            MessageListItem item;
+            const char* text = getmsg(&questText, &item, 701 + 10 * location + quest);
+            char line[260]; // display_print writes into its text: never a literal
+            snprintf(line, sizeof(line), "%s %s", now == 1 ? "Quest:" : "Done:", text);
+            display_print(line);
+            trace_event(TRACE_FLOW, "quest-line", "location=%d quest=%d %d->%d", location, quest, was, now);
+        }
+    }
+    pip_quest_seeded = true;
 }
 
 // 0x4875FC

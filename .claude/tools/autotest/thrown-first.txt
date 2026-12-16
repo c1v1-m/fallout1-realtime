@@ -1,0 +1,24 @@
+# What he threw comes first (2026-12-15, his „Yes, all five“): a rock he throws is noted for the prompt and lies among
+# its candidates. (The run ends with both rock and body out of the prompt's 2-tile reach, so the ranking is not seen.)
+name thrown-first
+map DESERT1.MAP
+seed 1
+duration 14
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 400
+dude stat ST 8
+dude stat AG 8
+dude skill throwing 200
+dude armor 2
+dude wield 19
+ipdump 7
+dude item 19 6
+spawn 16777291 20302 rot 5 hp 1 stat AG 1 hostile
+spawn 16777291 25900 rot 5 team 0
+at 0 shootmove
+# a film only to keep the run going after the kill, while the prompt settles
+clip 0 thrown-first 80 100 0
+
+expect ip-thrown\] id=
+expect ip-candidate\] pid=19 

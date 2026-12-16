@@ -29,6 +29,7 @@ int screenGetWidth();
 int screenGetHeight();
 void handleWindowSizeChanged();
 void svga_toggle_fullscreen();
+extern void (*svga_frame_hook)();
 void renderPresent();
 
 // MODS "VSync" (cfg vsync): hand each frame to the display on its refresh, at ~60 fps whatever the

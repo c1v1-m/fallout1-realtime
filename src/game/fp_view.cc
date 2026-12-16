@@ -3955,6 +3955,36 @@ bool fp_view_steer(float* x, float* y, float dt)
     return true;
 }
 
+// WHERE A PUSH OF THE LEFT STICK WALKS HIM THROUGH HIS EYES, and nothing else: fp_view_steer's walk half -- up along
+// the view, across it a strafe, handed back as a screen direction of length 1 -- with no look, no clock and no "he
+// steered" stamp of its own, so it can be asked outside the walk's one reading a frame. For the dodge (combat_rt's
+// rt_dodge_start, from Fallout 2 Realtime, here 2026-12-02): B + stick goes where the same push walks him, not where
+// it points on the flat screen (review of the F1 port 2026-12-04: with the view turned it went sideways to the walk,
+// or against it). Keep it in step with fp_view_steer. False when the view is not his to steer, or the stick is
+// inside the deadzone: *x / *y are left as they were.
+bool fp_view_walk_dir(float* x, float* y)
+{
+    if (!fp_view_owns_right_stick()) {
+        return false;
+    }
+    float ahead = -fp_stick(*y); // SDL's y is +down: up walks forward
+    float across = fp_stick(*x);
+    if (ahead == 0.0f && across == 0.0f) {
+        return false;
+    }
+    double wx = cos(fp_yaw) * ahead - sin(fp_yaw) * across;
+    double wz = sin(fp_yaw) * ahead + cos(fp_yaw) * across;
+    double sx = FP_S * wx;
+    double sy = FP_KZ * wz;
+    double len = sqrt(sx * sx + sy * sy);
+    if (len <= 1e-6) {
+        return false;
+    }
+    *x = (float)(sx / len);
+    *y = (float)(sy / len);
+    return true;
+}
+
 // Column-major 4x4 maths for the one matrix the shader needs.
 static void fp_mat_mul(const float* a, const float* b, float* out)
 {

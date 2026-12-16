@@ -1,0 +1,84 @@
+# TURN-BASED: THE Y WHEEL'S AMMO SEATS AT THE ORIGINAL'S PRICES (MODS "Combat" Turn-based, D6; from Fallout 2's review
+# 2026-11-30). The original empties a gun only in its inventory, and loads a kind its bar's reload would not take only
+# there too (a gun takes another kind only empty, and Fallout 1's bar reload -- item_w_try_reload -- takes the FIRST
+# box in the pack that fits): the inventory's price in a fight, 4 without Quick Pockets, as the wheel's other seats.
+# The kind the bar takes stays the reload's 2. Both used to cost a flat 2. The dude (AG 6 = 8 AP) holds a 10mm pistol
+# and carries 10mm AP (pid 30) from the start, so AP stays first in the pack (an unloaded box goes to the end). A knife
+# raider spawned hostile 22 rows south opens an original fight and walks at him, near enough to fight on (from 35 rows
+# off the Right hold was END COMBAT, which the original allows); PE 1 keeps him first.
+# The wheel's front is fixed: bare hands on top, UNLOAD next (clockwise), then a seat per kind the gun takes in pack
+# order (AP, then the unloaded JHP), the guns.
+#   turn 1: Y held, the stick right = UNLOAD: 4 (8 -> 4)
+#   turn 2: Y held, the stick down-left = the JHP seat, another kind than the AP the bar would take: 4 (8 -> 4)
+#   turn 3: UNLOAD again (8 -> 4), then the stick down-right = the AP seat -- the bar's own kind: 2 (4 -> 2)
+# Shots: the wheel open on turns 1 and 2.
+name tb-pad-ammo
+map DESERT1.MAP
+seed 1
+duration 70
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 400
+dude skill small_guns 150
+dude wield 8
+dude item 30 24
+
+spawn 16777291 24500 rot 5 wield 4 hostile hp 300
+
+wait 0 turn 30000
+note +100 turn-1-unload
+pad +300 Y 1
+axis +600 LX 32000
+screen +500
+pad +300 Y 0
+axis +600 LX 0
+wait +300 ready 8000
+note +300 end-turn-1
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+
+wait +0 turn 40000
+note +100 turn-2-load-the-other-kind
+pad +300 Y 1
+axis +600 LX -23000
+axis +0 LY 23000
+screen +500
+pad +300 Y 0
+axis +600 LX 0
+axis +0 LY 0
+wait +300 ready 8000
+note +300 end-turn-2
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+
+wait +0 turn 40000
+note +100 turn-3-unload
+pad +300 Y 1
+axis +600 LX 32000
+pad +800 Y 0
+axis +600 LX 0
+wait +300 ready 8000
+note +100 turn-3-load-the-bars-kind
+pad +300 Y 1
+axis +600 LX 23000
+axis +0 LY 23000
+pad +800 Y 0
+axis +600 LX 0
+axis +0 LY 0
+wait +300 ready 8000
+note +300 end-turn-3
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+note +2000 end
+
+expect autotest\] start combat=tb
+expect-count 2 \[ACTION/ammo-unload\] pid=8 cost=4 ap=4
+expect \[ACTION/ammo-load\] pid=29 cost=4 ap=4
+expect \[ACTION/ammo-load\] pid=30 cost=2 ap=2
+expect-count 2 \[INPUT/tb-pad\] Right-hold -> end-turn ap=4
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=2
+expect-not \[INPUT/tb-pad\] stick -> walk
+expect-not \[INPUT/ammo-refused\]
+expect-not WARN/autotest\] wait-timeout

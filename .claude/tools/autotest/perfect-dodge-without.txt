@@ -1,0 +1,15 @@
+# dodge-bullet by a dude WITHOUT the perk Perfect Dodge: nothing slows and no AP comes back.
+name perfect-dodge-without
+map DESERT1.MAP
+seed 1
+duration 20
+reaction 0.05
+dude tile 20100 rot 2
+dude stat AG 8
+dude stat EN 8
+dude hp 300
+spawn 16777291 21300 rot 5 wield 8 item 29 6 hostile stat PE 10
+at 0 quickstep
+
+expect-count >=2 \[COMBAT/dodge-iframe\] .*kind=bullet
+expect-not \[COMBAT/perfect-dodge\]

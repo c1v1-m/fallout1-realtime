@@ -1,0 +1,21 @@
+# The tape in a turn-based fight, skipped with B.
+name rewind-turnbased
+map DESERT1.MAP
+loadslot 1
+seed 1
+duration 40
+cfg wild_wasteland 1
+cfg wild_wasteland_deaths 9
+cfg realtime_combat 0
+dude curhp 2
+spawn 16777291 26275 rot 1 wield 8 item 29 4 hostile
+spawn 16777291 25275 rot 2 wield 8 item 29 4 hostile
+key 4000 32
+key 7000 32
+key 10000 32
+key 13000 32
+note 36000 end
+
+expect rewind-death\] slot=1 deaths=10 frames=\d\d+ play=1
+expect rewind-back\] slot=1 rc=0
+expect-not end why=dude-dead

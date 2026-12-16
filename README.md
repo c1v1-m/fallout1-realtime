@@ -22,11 +22,23 @@ You need your own copy of Fallout from [Steam](https://store.steampowered.com/ap
 - Your stats decide how fast you swing, aim and reload. Agility brings your action points back faster.
 - A stimpack heals over the next few seconds in a fight, so hits still hurt while it works. Hold the button and you inject one after another.
 - With the Awareness perk, red dots on the ground show how far a grenade or a rocket will blast, while you aim and while it flies.
+- New perk, Perfect Dodge (level 9, Agility 7): dodge an attack at the last moment and time slows down, and the dodge costs nothing.
+- The damage floats up over whoever was hit, in the game's own floating text, white to red by how hard. It can be switched off in MODS.
+- Wild Wasteland, a joke you can switch on in MODS: every tenth death rewinds like a video tape, back to your last save.
+- In turn-based fights, lines on the ground show how far you can walk and from where you can still attack, and a strip at the top shows who is next.
 - The whole game plays on a gamepad: fighting, looting, barter, dialogue, the Pip-Boy, the character screen.
 - With a pad, the screens show which pad button does what: the interface bar, the use icon, dialogue, the inventory, character selection and the character screen.
 - Two quick slots: LB for a stimpack or any drug or tool, RB for a grenade. Radial menus for skills, weapons, ammo and drugs.
+- On the road, as in Fallout 2, Outdoorsman can spot an encounter before it starts, and you choose whether to go.
+- RT on an empty gun reloads it, and a gun reloads the ammo type it had, as in Fallout 2.
+- What you threw comes first in the use prompt. A locked door offers the lockpick only after it has refused you, as in Fallout 2.
+- With the Awareness perk, wounded companions show their hit points beside the bar during a fight.
+- Orders for your companions, as in Fallout 2 Realtime. LT + D-pad: they go for whoever you aim at, follow you, hold their ground or charge. LT + A slows the world to a stop and opens the squad command, which stays open until you press B. Pick who with LB and RB, then send them to a spot to hold it, at anyone not on your side or to heal you. Point at a companion (R3 jumps to the next one) to choose their weapon or have them put on their best armour. X tells them to hold fire, L3 to keep their distance, and Y switches off their healing of you.
 - Hold BACK and you run to the nearest exit. Where the exits lead to more than one place, a wheel lets you pick where to go.
+- The pad rumbles when you are hit, harder for a bigger hit, and when something blows up near you.
 - Autosaves when you reach a new place or a quest moves on, and a quick save on the controller.
+- Save opens on your own slots, from slot 6 down, and names the save after the place. Slots 1 to 5 are the automatic saves.
+- A pad that drops out pauses the game.
 - On the Steam Deck it starts straight from the Steam library, in Game Mode.
 - Widescreen at the original scale, smooth movement and VSync. The wider view stops at the edge of the map, using the map edges of the High Resolution Patch that comes with the Steam version.
 - A MODS page in the options, where most of this can be switched back toward the original. To open it, pause the game, open Preferences and press X (M on the keyboard).
@@ -62,7 +74,7 @@ Run the installer again and click **Uninstall**. On the Deck it is `bash install
 | Button | What it does |
 |---|---|
 | Left stick | Walk |
-| Right stick | Look, aim |
+| Right stick | Look, aim, a cursor on your turn in a turn-based fight (A clicks) |
 | D-pad | Next action, scroll |
 | Hold Up | Pip-Boy |
 | Hold Down | Character |
@@ -76,11 +88,14 @@ Run the installer again and click **Uninstall**. On the Deck it is `bash install
 | A | Confirm, action |
 | B | Cancel |
 | B hold | Drugs, items |
+| B + stick | Dodge |
 | X hold | Run |
 | Y | Swap hands |
 | Y hold | Weapons, ammo |
 | LT + X | Reload |
 | LT + Y | Firing mode |
+| LT + D-pad | Squad orders |
+| LT + A | Squad command |
 | BACK | Inventory |
 | BACK hold | Run to exit |
 | START | Pause |
@@ -103,6 +118,8 @@ The first five slots on the save screen are used by the game itself:
 | 5 | Autosave each time a quest moves on |
 
 An autosave waits until the fight is over. Holding START quick-saves whenever you are out in the world, in a fight too.
+
+If you play on more than one machine, Steam Cloud can deliver a slot only partly when the other machine syncs while an upload is still running. The game checks for that: Continue offers the last complete save instead, and the load screen asks before it loads one. Saves made by this version also carry your companions, so one that a half-copied slot would have lost comes back.
 
 > [!CAUTION]
 > **Your own saves in slots 1 to 5 WILL BE OVERWRITTEN.** Save them again into slot 6 or later before you start, or back up the `SAVEGAME` folder.

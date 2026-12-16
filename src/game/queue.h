@@ -70,6 +70,7 @@ int queue_reset();
 int queue_exit();
 int queue_load(DB_FILE* stream);
 int queue_save(DB_FILE* stream);
+int queue_adopt_orphans(Object* owner);
 int queue_add(int delay, Object* owner, void* data, int eventType);
 int queue_remove(Object* owner);
 int queue_remove_this(Object* owner, int eventType);

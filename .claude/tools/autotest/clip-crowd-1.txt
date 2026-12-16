@@ -1,0 +1,21 @@
+# MODS film (2026-12-15, „Yes, film them“): Crowds make room On -- eight knifers, six places round him.
+name clip-crowd-1
+map DESERT1.MAP
+seed 1
+duration 9
+cfg crowd_make_room 1
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 900
+spawn 16777291 20104 rot 0 wield 4 hostile hp 300
+spawn 16777291 20096 rot 1 wield 4 hostile hp 300
+spawn 16777291 20900 rot 2 wield 4 hostile hp 300
+spawn 16777291 19300 rot 3 wield 4 hostile hp 300
+spawn 16777291 20108 rot 4 wield 4 hostile hp 300
+spawn 16777291 20092 rot 5 wield 4 hostile hp 300
+spawn 16777291 21300 rot 0 wield 4 hostile hp 300
+spawn 16777291 18900 rot 1 wield 4 hostile hp 300
+at 0 idle
+clip 1500 crowd-1 100 60 0
+
+expect clip-done name=crowd-1 pictures=100 written=1

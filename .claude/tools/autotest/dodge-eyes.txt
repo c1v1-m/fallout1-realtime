@@ -1,0 +1,56 @@
+# THROUGH HIS EYES THE DODGE GOES WHERE THE STICK WALKS HIM (review of the F1 port 2026-12-04). In the 3D view F9 the
+# stick walks along the view, not the screen (fp_view_steer): up = a step ahead of him, right = a step to his right. The
+# dodge read the raw stick and went the flat screen's way: with the view untouched 53 degrees off the walk for a push
+# up, and once the view was turned sideways to the walk or straight against it. Now it asks fp_view_walk_dir.
+#   1-2: the view as he faces (rot 0: up-right on the screen) -- up dodges up-right (37, raw 90), right to his right
+#        (346, raw 0)
+#   3-4: the view turned ~160 deg by the right stick held 1 s -- up dodges where the walk goes (~247, raw 90), right
+#        too (~175, raw 0)
+#   5:   Diablo's view F8 walks the screen's way, and so does the dodge (0)
+name dodge-eyes
+map DESERT1.MAP
+seed 1
+duration 14
+dude tile 20100 rot 0
+dude hp 300
+
+# F9: through his eyes
+key 1200 323
+# 1: stick up + B
+axis 2000 LY -32767
+tap +80 B
+axis +100 LY 0
+# 2: stick right + B
+axis 3200 LX 32767
+tap +80 B
+axis +100 LX 0
+# turn the view: the right stick held right for 1 s
+axis 4400 RX 32767
+axis 5400 RX 0
+# 3: stick up + B
+axis 6000 LY -32767
+tap +80 B
+axis +100 LY 0
+# 4: stick right + B
+axis 7200 LX 32767
+tap +80 B
+axis +100 LX 0
+# F8: Diablo's view
+key 8400 322
+# 5: stick right + B
+axis 9400 LX 32767
+tap +80 B
+axis +100 LX 0
+# back to the plain game
+key 10600 322
+note +1000 end
+
+# the checks (run.js)
+expect \[FLOW/fp-view\] mode=1
+expect \[ACTION/dodge\] n=1 ang=3[5-9] tile=
+expect \[ACTION/dodge\] n=2 ang=34\d tile=
+expect \[ACTION/dodge\] n=3 ang=2[2-6]\d tile=
+expect \[ACTION/dodge\] n=4 ang=1[6-8]\d tile=
+expect \[FLOW/fp-view\] mode=2
+expect \[ACTION/dodge\] n=5 ang=0 tile=
+expect-count 5 \[ACTION/dodge-end\] n=\d why=(done|blocked)

@@ -105,6 +105,15 @@ bool gamepad_ui_set_suppress_a_click(bool suppress);
 // a nested modal (dialog_out) has run its own input loop and the outer edges are stale.
 unsigned int gamepad_ui_input_epoch();
 void gamepad_ui_bump_input_epoch();
+// The reload LB's tap asks for (AP, the reload animation, the buzz when there is nothing to load).
+void gamepad_ui_request_reload(const char* src);
+// MODS "Pad lost: pause" (cfg pad_lost_pause): a pad that drops out opens the pause menu.
+void gamepad_ui_set_pad_lost_pause(bool on);
+bool gamepad_ui_get_pad_lost_pause();
+void gamepad_ui_test_pad_lost();
+// combat_rt refused the dodge the pad's B + left stick asked for (combat_rt_request_dodge): that B's HOLD is the drug
+// wheel's again. Its tap stays spent.
+void gamepad_ui_dodge_refused();
 bool gamepad_ui_a_click_suppressed();
 void gamepad_ui_set_suppress_snap(bool active);
 // Set while a pre-game modal screen with no live session is up (the death scene): the gameplay
@@ -180,6 +189,16 @@ void gamepad_ui_lockpick_used(int pid, Object* target, bool fromHand);
 int gamepad_ui_quick_slot_get(int slot);
 void gamepad_ui_quick_slot_set(int slot, int pid);
 void gamepad_ui_quick_slots_reset();
+
+// CONTROLLER RUMBLE (2026-11-08, MODS "Rumble", cfg `rumble`, default on): a short pulse when the dude is hurt,
+// harder the bigger the share of his hit points the blow took (called from combat.cc's damage path), and when
+// something blows up near him, harder the closer (the realtime blast commit in combat_rt, and the explosion
+// action for dynamite, plastic explosives and a script's blast). Only to a real pad, only while the world is
+// on screen and live, only with the game window in front -- see gpui_rumble_pad.
+void gamepad_ui_rumble_hit(int damage);
+void gamepad_ui_rumble_blast(int tile, int elevation);
+bool gamepad_ui_get_rumble();
+void gamepad_ui_set_rumble(bool on);
 
 } // namespace fallout
 

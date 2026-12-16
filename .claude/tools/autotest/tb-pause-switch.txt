@@ -1,0 +1,53 @@
+# THE PAUSE MENU'S X SWITCHES THE COMBAT MODE (his "Ano, přidej" 2026-12-02, after "turn based se dá přepínat
+# tlačítkem na gamepadu?"). Over the menu's buttons "X Turn-based" (under them "Y Controls"): X sets MODS "Combat"'s
+# other value (and the cfg), the plate turns to the next one, and the game switches on the first world frame with no
+# fight on -- no load needed any more. In a fight the press waits for the fight's end.
+# The run starts in Realtime (the run folder's cfg). A knife raider stands two rows south, team 1: nobody's enemy.
+#   1 START, X: the plate says "X Realtime" now; B closes the menu -> Turn-based at once ("Turn-based combat.")
+#   2 LT + RT on the raider: the ORIGINAL fight opens (the dude first), proof the switch took without a load
+#   3 on his turn START, X, B: Realtime chosen, but the original fight goes on -- no switch in the middle of it
+# ⚠️ X writes fallout.cfg (realtime_combat 0, then 1 again): run it only through the original session's scratchpad
+# tbfork/f1safe.sh, which puts the cfg (and SLOT01) back byte for byte.
+name tb-pause-switch
+map DESERT1.MAP
+seed 1
+duration 40
+dude tile 20100 rot 2
+dude stat AG 6
+dude hp 300
+dude skill small_guns 150
+dude wield 8
+dude item 29 24
+
+spawn 16777291 20500 rot 5 wield 4 team 1 hp 300
+
+note 1000 pause-x
+open 1500 options
+tap 2600 X
+screen 3400
+tap 3900 B
+note 5500 switched
+axis 6000 LT 32767
+axis 6800 RT 32767
+axis 6950 RT -32768
+axis 7300 LT -32768
+wait 7400 turn 20000
+note +500 his-turn-pause-x
+tap +300 START
+tap +1200 X
+tap +800 B
+note +3000 end
+
+expect autotest\] start combat=rt
+expect \[FLOW/pause-combat\] value=turn-based by=pause-x
+expect \[FLOW/pause-hint\] x=Realtime
+expect \[FLOW/combat-switch\] to=turn-based
+expect \[FLOW/combat-mode\] mode=turn-based was=realtime why=switch
+expect \[STATE/msg\] Turn-based combat\.
+expect \[COMBAT/tb-begin\] resume=0 atk=18000
+expect \[COMBAT/tb-turn\] round=1 who=DUDE
+expect \[FLOW/pause-combat\] value=realtime by=pause-x
+# chosen in the original fight: no switch while it goes on
+expect-not \[FLOW/combat-mode\] mode=realtime was=turn-based
+expect-count 1 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout

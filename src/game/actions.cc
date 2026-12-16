@@ -12,10 +12,12 @@
 #include "game/critter.h"
 #include "game/display.h"
 #include "game/game.h"
+#include "game/gamepad_ui.h"
 #include "game/gconfig.h"
 #include "game/gmouse.h"
 #include "game/gsound.h"
 #include "game/intface.h"
+#include "game/interact_prompt.h"
 #include "game/item.h"
 #include "game/map.h"
 #include "game/object.h"
@@ -813,13 +815,15 @@ int action_attack(Attack* attack)
     // flight. Nothing of a ranged attack needs the target's slot at its start (the dodge and the hit
     // reaction are registered at the commit, the shot is aimed at the release -- rt_reaim), so it walks
     // on until the bullet arrives; a hit's stagger or a knockdown stops it THEN. A melee swing still
-    // stops its target: it needs it in reach.
+    // stops its target: it needs it in reach -- but not the dude in his own dodge (2026-12-02, from Fallout 2
+    // Realtime): stepping out of that reach is what the dodge is for, and the commit decides what the blow
+    // does (combat_rt.cc rt_dodge_filter).
     int targetAnim = item_w_anim(attack->attacker, attack->hitMode);
     bool shotLeavesTarget = combat_rt_enabled() && (targetAnim >= ANIM_FIRE_SINGLE || targetAnim == ANIM_THROW_ANIM);
     bool keepDefenderReload = combat_rt_enabled()
         && (shotLeavesTarget
             || combat_rt_is_reloading(attack->defender) || combat_rt_is_injecting(attack->defender)
-            || combat_rt_in_heavy_reaction(attack->defender));
+            || combat_rt_in_heavy_reaction(attack->defender) || combat_rt_dude_dodging(attack->defender));
     if (!keepDefenderReload && register_clear(attack->defender) == -2) {
         // The defender is in a PRIORITIZED sequence -- almost always its OWN attack swing.
         // Turn-based can't reach here (you can't be attacked mid-swing), but realtime can, and
@@ -857,7 +861,7 @@ int action_attack(Attack* attack)
         if (combat_rt_enabled()
             && (shotLeavesTarget
                 || combat_rt_is_reloading(attack->extras[index]) || combat_rt_is_injecting(attack->extras[index])
-                || combat_rt_in_heavy_reaction(attack->extras[index]))) {
+                || combat_rt_in_heavy_reaction(attack->extras[index]) || combat_rt_dude_dodging(attack->extras[index]))) {
             continue;
         }
         if (register_clear(attack->extras[index]) == -2) {
@@ -1468,6 +1472,9 @@ static int action_ranged(Attack* attack, int anim)
                 fl->target = combat_rt_enabled() ? attack->defender : NULL;
                 fl->elevation = attack->defender->elevation;
                 fl->thrown = anim == ANIM_THROW_ANIM;
+                if (fl->thrown && attack->attacker == obj_dude && !isGrenade && damageType != DAMAGE_TYPE_EXPLOSION) {
+                    interact_prompt_note_thrown(projectile);
+                }
                 fl->isGrenade = isGrenade;
                 fl->damageType = damageType;
                 fl->eraseAtEnd = isGrenade || damageType == DAMAGE_TYPE_EXPLOSION;
@@ -2350,6 +2357,13 @@ int action_explode(int tile, int elevation, int minDamage, int maxDamage, Object
         }
     }
 
+    // Realtime build: a charge, a trap or a script's blast going off inside the dude's dodge i-frames does not take
+    // him (from Fallout 2 Realtime, 2026-12-02, his „PROČ NEJDE DOdgenout i výbuch tho?“) -- not its target here,
+    // and off its extras below, before their animations are cleared (his slide's pose would be one of them).
+    if (critter != NULL && combat_rt_dodge_spares(critter)) {
+        critter = NULL;
+    }
+
     combat_ctd_init(attack, explosion, critter, HIT_MODE_PUNCH, HIT_LOCATION_TORSO);
 
     attack->tile = tile;
@@ -2365,6 +2379,7 @@ int action_explode(int tile, int elevation, int minDamage, int maxDamage, Object
     }
 
     compute_explosion_on_extras(attack, 0, 0, 1);
+    combat_rt_dodge_spare_extras(attack);
 
     for (int index = 0; index < attack->extrasLength; index++) {
         Object* critter = attack->extras[index];
@@ -2385,6 +2400,8 @@ int action_explode(int tile, int elevation, int minDamage, int maxDamage, Object
         register_object_play_sfx(explosion, "whn1xxx1", 0);
         register_object_funset(explosion, OBJECT_HIDDEN, 0);
         register_object_animate_and_hide(explosion, ANIM_STAND, 0);
+        // The pad feels it go off, harder the nearer the dude (MODS "Rumble", from Fallout 2).
+        gamepad_ui_rumble_blast(tile, elevation);
         show_damage(attack, 0, 1);
 
         for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {

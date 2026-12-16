@@ -4063,7 +4063,7 @@ static void DrawInfoWin()
                 if (perk != -1) {
                     title = perk_name(perk);
                     description = perk_description(perk);
-                    graphicId = perk + 72;
+                    graphicId = perk_picture(perk);
                     card_footer_for_perk(perk);
                     DrawCard(graphicId, title, NULL, description);
                 }
@@ -6951,12 +6951,12 @@ static void RedrwDPrks()
     card_footer_for_perk(name_sort_list[crow + cline].value);
     if (perk_level(name_sort_list[crow + cline].value)) {
         snprintf(perkRankBuffer, sizeof(perkRankBuffer), "(%d)", perk_level(name_sort_list[crow + cline].value));
-        DrawCard2(name_sort_list[crow + cline].value + 72,
+        DrawCard2(perk_picture(name_sort_list[crow + cline].value),
             perk_name(name_sort_list[crow + cline].value),
             perkRankBuffer,
             perk_description(name_sort_list[crow + cline].value));
     } else {
-        DrawCard2(name_sort_list[crow + cline].value + 72,
+        DrawCard2(perk_picture(name_sort_list[crow + cline].value),
             perk_name(name_sort_list[crow + cline].value),
             NULL,
             perk_description(name_sort_list[crow + cline].value));
@@ -7112,12 +7112,12 @@ static int perks_dialog()
     if (perk_level(name_sort_list[crow + cline].value)) {
         char perkRankBuffer[32];
         snprintf(perkRankBuffer, sizeof(perkRankBuffer), "(%d)", perk_level(name_sort_list[crow + cline].value));
-        DrawCard2(name_sort_list[crow + cline].value + 72,
+        DrawCard2(perk_picture(name_sort_list[crow + cline].value),
             perk_name(name_sort_list[crow + cline].value),
             perkRankBuffer,
             perk_description(name_sort_list[crow + cline].value));
     } else {
-        DrawCard2(name_sort_list[crow + cline].value + 72,
+        DrawCard2(perk_picture(name_sort_list[crow + cline].value),
             perk_name(name_sort_list[crow + cline].value),
             NULL,
             perk_description(name_sort_list[crow + cline].value));

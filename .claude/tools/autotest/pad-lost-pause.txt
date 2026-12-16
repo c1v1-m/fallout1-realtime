@@ -1,0 +1,13 @@
+# A pad that drops out opens the pause menu (2026-12-16, his „Build 7, 8 and 9“). `padlost` stands in for the
+# real loss, which the virtual pad never arms.
+name pad-lost-pause
+map DESERT1.MAP
+seed 1
+duration 7
+dude tile 20300 rot 2
+padlost 2000
+screen 3500
+pad 4500 START 1
+pad 4700 START 0
+expect pad-lost\] armed=1 test=1
+expect pad-lost\] pause=1

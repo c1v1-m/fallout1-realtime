@@ -1,0 +1,18 @@
+# The Save screen opens on a free slot from 6 and an empty slot is named after the place (2026-12-16, his
+# „Build 7, 8 and 9“). START -> pause menu, A -> Save, A -> overwrite? A -> the comment box; B backs out of all.
+name save-own-slot
+map DESERT1.MAP
+seed 1
+duration 14
+dude tile 20300 rot 2
+tap 1000 START
+tap 2500 A
+screen 4000
+tap 5000 A
+tap 6500 A
+screen 8000
+tap 9000 B
+tap 10000 B
+tap 11000 B
+expect save-own-slot\] slot=([6-9]|10) 
+expect save-comment\] slot=([6-9]|10) text=.

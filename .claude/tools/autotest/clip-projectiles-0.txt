@@ -1,0 +1,14 @@
+# MODS film (2026-12-15, his „vyskočí okénko co to dělá“): Projectiles Vanilla -- a shot lands the moment it is fired.
+name clip-projectiles-0
+map DESERT1.MAP
+seed 1
+duration 9
+cfg projectiles 0
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+spawn 16777291 20900 rot 5 wield 9 item 29 60 hostile stat PE 10
+at 0 idle
+clip 1200 projectiles-0 100 60 16777291
+
+expect clip-done name=projectiles-0 pictures=100 written=1

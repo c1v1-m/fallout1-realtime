@@ -1,0 +1,25 @@
+# F1 travel like F2 (2026-12-15, his „Změň ho jako na F2“): with Outdoorsman 95 an encounter on the road is spotted
+# first (XP, a yes/no box). The stick walks the party east from Vault 13; every roll meets something (test hook
+# wm_force_encounter; its stick must read neutral first). The first box: B walks on. The next: A goes in.
+# ⚠️ Spotting is capped at 95 % (Fallout 2's rule), so about one run in ten misses one of the two: run it again.
+name wm-spot-encounter
+map DESERT1.MAP
+seed 1
+duration 24
+cfg wm_force_encounter 1
+cfg spot_encounters 1
+dude skill outdoorsman 300
+
+mapgo 1000 WORLD
+axis 2500 LX 32767
+screen 6000
+tap 6500 B
+axis 7000 LX 0
+axis 7300 LX 32767
+screen 12000
+tap 12500 A
+screen 17000
+
+expect wm-encounter-spot\] outdoorsman=95 .*spotted=1
+expect wm-encounter-spot\] answer=walk-on xp=5
+expect wm-encounter-spot\] answer=go xp=5

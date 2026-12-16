@@ -1,0 +1,77 @@
+# TURN-BASED: THE RIGHT STICK IS THE CURSOR ON HIS TURN (2026-12-14, his „Jen v tahovém boji“). A knife raider four
+# rows south, nothing locked. The stick pushed at him brings the pointer up on the dude and onto the raider: the
+# attack cursor with the chance; A there is the shot (5 of 10 AP). Pulled off him over the sand it is the hex with
+# its AP, and A walks there. Next turn the stick wakes it on the raider again (the one it last pointed at) and RT
+# shoots him. The turn after, a real mouse (the Deck's trackpad) wakes it.
+#   1 the chance over the raider   2 the hex with its AP   3 the second turn's RT   4 the mouse's turn
+name tb-pad-cursor
+map DESERT1.MAP
+seed 1
+duration 80
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 10
+dude stat PE 1
+dude hp 300
+dude skill small_guns 150
+dude wield 8
+dude item 29 24
+
+spawn 16777291 20900 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 turn-1-point-and-A
+axis +200 RX 16000
+axis +0 RY 12000
+wait +50 aimed 4000
+axis +0 RX 0
+axis +0 RY 0
+screen +600
+tap +200 A
+wait +300 ready 8000
+note +100 the-hex
+axis +100 RX -20000
+axis +450 RX 0
+screen +700
+tap +200 A
+wait +600 ready 8000
+note +200 end-turn
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+
+wait +0 turn 40000
+note +100 turn-2-RT
+axis +200 RX 9000
+wait +20 aimed 4000
+axis +0 RX 0
+screen +600
+axis +200 RT 32767
+axis +150 RT -32768
+wait +300 ready 8000
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+
+wait +0 turn 40000
+note +100 turn-3-mouse
+mouse +200 3 2 10 30
+screen +900
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+note +1000 end
+
+expect autotest\] start .*combat=tb
+expect \[INPUT/tb-pad\] cursor -> on target=18000 .*ok=1 why=stick
+expect \[INPUT/tb-pad\] cursor -> on target=\d+ pid=16777291 ok=1 why=stick
+expect \[INPUT/tb-pad\] cursor -> enemy target=\d+ pid=16777291
+expect \[COMBAT/tb-attack\] who=DUDE .*->pid=16777291 weapon=8 .*ap=5 left=5 rc=0
+expect \[INPUT/tb-pad\] cursor -> ground
+expect \[ACTION/tb-step\]
+expect \[INPUT/tb-pad\] cursor -> off .*why=walk
+expect \[INPUT/tb-pad\] RT -> attack target=\d+ pid=16777291 ok=1 why=cursor
+expect-count 2 \[COMBAT/tb-attack\] who=DUDE
+expect \[INPUT/tb-pad\] cursor -> on .*why=mouse
+expect \[INPUT/tb-pad\] cursor -> off .*why=turn
+expect-count 4 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout
+expect-not \[COMBAT/attack\]

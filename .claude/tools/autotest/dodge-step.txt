@@ -1,0 +1,41 @@
+# THE DODGE (from Fallout 2 Realtime, his pick „postav úskok“ 2026-11-30; F1 port 2026-12-02, his „Yes, port it“): B
+# with the left stick pushed is a quickstep of two hexes that way, 2 AP in a fight, at once on the press. A knife
+# raider far off makes it a fight; the dude dodges RIGHT, then UP-LEFT. The stick is let go during each slide (the
+# slide goes on by itself), so no walk follows it. The B press is the dodge's alone: no cancel on its release, no drug
+# wheel. `screen` = the presented frame:
+#   1 mid-dodge right (the pose)   2 after it   3 mid-dodge up-left   4 after it
+name dodge-step
+map DESERT1.MAP
+seed 1
+duration 7
+dude tile 20100 rot 2
+dude stat AG 8
+dude hp 300
+dude item 40 2
+
+spawn 16777291 22500 rot 5 wield 4 hostile
+
+# right
+axis 2000 LX 32767
+tap +60 B
+axis +100 LX 0
+screen +20
+screen +500
+# up-left
+axis +700 LX -23170
+axis +0 LY -23170
+tap +60 B
+axis +100 LX 0
+axis +0 LY 0
+screen +20
+screen +500
+note +1000 end
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 ang=0 .*cost=2 .*src=pad
+expect \[ACTION/dodge\] n=2 ang=135 .*cost=2 .*src=pad
+expect-count 2 \[ACTION/dodge-end\] n=\d why=done moved=2\.00 dist=2
+# the press was the dodge's alone
+expect-not \[ACTION/cancel\]
+expect-not \[FLOW/world-hold\] on
+expect-not \[ACTION/dodge-refused\]

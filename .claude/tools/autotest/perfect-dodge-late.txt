@@ -1,0 +1,16 @@
+# The perk Perfect Dodge against a swing dodged EARLY (the blow lands late in the dodge): a plain dodge, its AP gone.
+name perfect-dodge-late
+map DESERT1.MAP
+seed 1
+duration 14
+reaction 0.1
+dude tile 20100 rot 2
+dude stat AG 8
+dude stat EN 8
+dude hp 300
+spawn 16777291 20300 rot 5 wield 4 hostile hp 400
+at 0 quickstep 10100
+dude perk 64
+
+expect-count >=1 \[COMBAT/dodge-iframe\] .*kind=melee.*since=0\.(1[6-9]|2)
+expect-not \[COMBAT/perfect-dodge\] .*since=0\.(1[6-9]|[2-9])

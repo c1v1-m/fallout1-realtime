@@ -1,4 +1,5 @@
 #include "game/item.h"
+#include "game/game_trace.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1233,6 +1234,28 @@ int item_w_try_reload(Object* critter, Object* weapon)
     int capacity = item_w_max_ammo(weapon);
     if (quantity == capacity) {
         return -1;
+    }
+
+    // CE (from vanilla Fallout 2, 2026-12-16): the type that was in the gun comes first -- an empty gun that shot AP
+    // loads AP again, not whatever fitting box lies first in the pack. Only when none of it is carried does any
+    // fitting ammo do, as vanilla F1 always did. NPCs reload the same way (as in F2).
+    int lastAmmoPid = weapon->data.item.weapon.ammoTypePid;
+    if (lastAmmoPid != -1) {
+        int sameIndex = -1;
+        while (1) {
+            Object* ammo = inven_find_type(critter, ITEM_TYPE_AMMO, &sameIndex);
+            if (ammo == NULL) {
+                break;
+            }
+            if (ammo->pid == lastAmmoPid && item_w_can_reload(weapon, ammo)) {
+                trace_event(TRACE_ACTION, "reload-same-ammo", "who=%d weapon=%d ammo=%d", critter->pid, weapon->pid, ammo->pid);
+                int rc = item_w_reload(weapon, ammo);
+                if (rc == 0) {
+                    obj_destroy(ammo);
+                }
+                return rc == -1 ? -1 : 0;
+            }
+        }
     }
 
     int inventoryItemIndex = -1;

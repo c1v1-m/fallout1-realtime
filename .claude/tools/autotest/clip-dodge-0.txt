@@ -1,0 +1,14 @@
+# MODS film (2026-12-15, his „vyskočí okénko co to dělá“): Dodge Off -- he takes the shots.
+name clip-dodge-0
+map DESERT1.MAP
+seed 1
+duration 9
+cfg dodge 0
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+spawn 16777291 20900 rot 5 wield 8 item 29 12 hostile stat PE 10
+at 0 idle
+clip 1200 dodge-0 100 60 16777291
+
+expect clip-done name=dodge-0 pictures=100 written=1

@@ -1,0 +1,22 @@
+# A save that fails half way (a map that cannot be read) leaves the slot's old save as it was (2026-12-14). Vanilla
+# lost it: its SAVE.DAT was never backed up.
+name save-fail-keeps-old
+map DESERT1.MAP
+seed 1
+duration 18
+dude tile 20100 rot 2
+pad 1000 START 1
+pad 2100 START 0
+copyfile 3500 MKDIR MAPS\ZZZZ.SAV
+pad 5000 START 1
+pad 6100 START 0
+copyfile 8500 RMDIR MAPS\ZZZZ.SAV
+key 10000 321
+key 11000 13
+note 16000 end
+
+expect save-slot\] slot=1 desc=Quick Save rc=0
+expect save-slot\] slot=1 desc=Quick Save rc=-1
+expect slot-check\] slot=1 why=screen result=whole
+expect RMDIR.*ok=1
+expect-not load-handler-failed

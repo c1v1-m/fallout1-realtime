@@ -1,0 +1,20 @@
+# MODS film (2026-12-15, „Yes, film them“): Walk around people Off -- he walks at a bystander.
+name clip-npcslide-0
+map DESERT1.MAP
+seed 1
+duration 9
+cfg free_move 0
+cfg npc_slide 0
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+spawn 16777291 20700 rot 5 team 0
+clip 200 npcslide-0 100 60 16777291
+stickto 300 20700
+axis 2300 LX 0
+axis 2300 LY 0
+stickto 3400 20100
+axis 5400 LX 0
+axis 5400 LY 0
+
+expect clip-done name=npcslide-0 pictures=100 written=1

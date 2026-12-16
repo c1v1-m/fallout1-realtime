@@ -89,6 +89,65 @@ static unsigned int ip_recent_loot_at = 0;
 #define IP_DOOR_TRIED_MS 120000
 static Object* ip_door_tried = NULL;
 static unsigned int ip_door_tried_at = 0;
+// ...and the pick waits for the door's ANSWER (from Fallout 2 Realtime 2026-11-15, his Deck in Vault City: já mluvím
+// ale o dveYích, které ali otevYít a pak jsem je mohl lockpickovat; F1 2026-12-15). The lock flag is not the answer:
+// vanilla's obj_use_door only clicks it, and a door opens unless its own script says no. Now obj_use_door reports
+// (interact_prompt_note_locked_door): a refusal arms the pick, an opening never does, and a door that opened for him
+// is a plain door until the map changes or the door refuses him after all. An open door never offers the pick.
+static bool ip_door_refused = false; // ip_door_tried has answered: its script kept it shut
+#define IP_DOOR_OPENS_MAX 32
+static int ip_door_opens_tile[IP_DOOR_OPENS_MAX]; // -1 = a slot given back by a refusal
+static int ip_door_opens_elev[IP_DOOR_OPENS_MAX];
+static int ip_door_opens_count = 0;
+static int ip_door_opens_next = 0;
+
+// Kept by TILE and elevation, not by object id: ids repeat inside a map, a door never moves.
+static int ip_door_opens_find(Object* door)
+{
+    for (int i = 0; i < ip_door_opens_count; i++) {
+        if (ip_door_opens_tile[i] == door->tile && ip_door_opens_elev[i] == door->elevation) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool ip_door_opens(Object* door)
+{
+    return ip_door_opens_find(door) != -1;
+}
+
+void interact_prompt_note_locked_door(Object* door, bool opens)
+{
+    if (door == NULL) {
+        return;
+    }
+    if (opens) {
+        if (door == ip_door_tried) {
+            ip_door_tried = NULL;
+            ip_door_refused = false;
+        }
+        if (!ip_door_opens(door)) {
+            ip_door_opens_tile[ip_door_opens_next] = door->tile;
+            ip_door_opens_elev[ip_door_opens_next] = door->elevation;
+            ip_door_opens_next = (ip_door_opens_next + 1) % IP_DOOR_OPENS_MAX;
+            if (ip_door_opens_count < IP_DOOR_OPENS_MAX) {
+                ip_door_opens_count++;
+            }
+        }
+        trace_event(TRACE_FLOW, "ip-door-opens", "pid=%d id=%d tile=%d elev=%d", door->pid, door->id, door->tile, door->elevation);
+        return;
+    }
+    // Shut by its script: tried, however the use came (A or the mouse), so the next A picks it. Its latest answer wins.
+    int known = ip_door_opens_find(door);
+    if (known != -1) {
+        ip_door_opens_tile[known] = -1;
+    }
+    ip_door_tried = door;
+    ip_door_tried_at = get_time();
+    ip_door_refused = true;
+    trace_event(TRACE_FLOW, "ip-door-refused", "pid=%d id=%d tile=%d elev=%d", door->pid, door->id, door->tile, door->elevation);
+}
 static Object* ip_pending = NULL;  // queued by the A hook, performed from the tick
 static int ip_pending_kind = IP_NONE;
 
@@ -349,7 +408,15 @@ static int ip_classify(Object* obj)
         if (hasProto && proto->scenery.type == SCENERY_TYPE_GENERIC && (obj->flags & OBJECT_FLAT) != 0) {
             return IP_NONE;
         }
-        return (isDoor && obj_is_locked(obj)) ? IP_LOCKPICK : IP_USE;
+        if (isDoor && obj_is_locked(obj)) {
+            // Open, the flag notwithstanding: A shuts it, and there is nothing to pick. Only obj_use_door's own answer
+            // says whether it opened FOR HIM (ip_door_refused).
+            if (obj->frame != 0) {
+                return IP_USE;
+            }
+            return ip_door_opens(obj) ? IP_USE : IP_LOCKPICK;
+        }
+        return IP_USE;
     }
     case OBJ_TYPE_CRITTER:
         if ((obj->data.critter.combat.results & DAM_DEAD) != 0) {
@@ -541,7 +608,10 @@ static int ip_build_actions(Object* obj, int* out)
     // rattling a locked door is at least honest feedback. Same for a locked chest.
     if (def == IP_LOCKPICK) {
         bool door = FID_TYPE(obj->fid) == OBJ_TYPE_SCENERY;
-        bool tried = obj == ip_door_tried && get_time() - ip_door_tried_at < IP_DOOR_TRIED_MS;
+        // Tried AND refused: until the door has answered, a USE on its way is not a refusal (ip_door_refused). Never in
+        // the original's fight (MODS "Combat" Turn-based): it refuses every lock pick there, so the door stays on its use.
+        bool tried = obj == ip_door_tried && ip_door_refused && get_time() - ip_door_tried_at < IP_DOOR_TRIED_MS
+            && !combat_rt_tb_fight();
         if (door && !tried) {
             out[0] = IP_USE; // used first (ip_door_tried); the pick one tap away
             out[n++] = IP_LOCKPICK;
@@ -630,6 +700,36 @@ static int ip_chosen_kind()
 static int ip_priority(int kind)
 {
     return kind == IP_GET ? 0 : 1;
+}
+
+// WHAT HE THREW COMES FIRST (2026-12-15, his pick from the ideas list): a knife, spear or rock he threw outranks bodies,
+// doors and boxes in the prompt for IP_THROWN_MS, so after the fight one A picks it up. By id -- the object is the item
+// itself, lying where it landed; once picked up it is in his pack and off the map, which ends it.
+#define IP_THROWN_MAX 4
+#define IP_THROWN_MS 120000
+static int ip_thrown_id[IP_THROWN_MAX] = { -1, -1, -1, -1 };
+static unsigned int ip_thrown_at[IP_THROWN_MAX];
+static int ip_thrown_next = 0;
+
+void interact_prompt_note_thrown(Object* item)
+{
+    if (item == NULL) {
+        return;
+    }
+    ip_thrown_id[ip_thrown_next] = item->id;
+    ip_thrown_at[ip_thrown_next] = get_time();
+    ip_thrown_next = (ip_thrown_next + 1) % IP_THROWN_MAX;
+    trace_event(TRACE_FLOW, "ip-thrown", "id=%d pid=%d", item->id, item->pid);
+}
+
+static bool ip_is_thrown(Object* obj)
+{
+    for (int i = 0; i < IP_THROWN_MAX; i++) {
+        if (ip_thrown_id[i] != -1 && ip_thrown_id[i] == obj->id && elapsed_time(ip_thrown_at[i]) < IP_THROWN_MS) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // âš ï¸ NOTHING THROUGH A WALL (2026-10-13, "mohu interagovat s trezorem pÅ™es zeÄ v poslednÃ­m patÅ™e ve
@@ -845,6 +945,9 @@ static Object* ip_find_nearest(int* kindOut)
             continue;
         }
         int prio = ip_priority(kind);
+        if (kind == IP_GET && ip_is_thrown(obj)) {
+            prio = 2;
+        }
         // Just looted (see ip_recent_loot): ranked as if further off, so another body of the same
         // kind in reach goes first.
         if (obj == ip_recent_loot && (kind == IP_LOOT_CORPSE || kind == IP_LOOT_CONTAINER)
@@ -1846,11 +1949,8 @@ void interact_prompt_tick()
             ip_recent_loot = obj;
             ip_recent_loot_at = get_time();
         }
-        // A locked door has been tried with USE: if it stays locked, the next A picks it.
-        if (kind == IP_USE && FID_TYPE(obj->fid) == OBJ_TYPE_SCENERY && ip_classify(obj) == IP_LOCKPICK) {
-            ip_door_tried = obj;
-            ip_door_tried_at = get_time();
-        }
+        // A locked door tried with USE answers through interact_prompt_note_locked_door (obj_use_door): a refusal
+        // arms the pick, an opening never does.
         return;
     }
 
@@ -2120,6 +2220,17 @@ void interact_prompt_notify_object_freed(Object* obj)
     if (ip_pending == obj) {
         ip_pending = NULL;
         ip_pending_kind = IP_NONE;
+    }
+}
+
+void interact_prompt_forget_map()
+{
+    ip_door_opens_count = 0;
+    ip_door_opens_next = 0;
+    ip_door_tried = NULL;
+    ip_door_refused = false;
+    for (int i = 0; i < IP_THROWN_MAX; i++) {
+        ip_thrown_id[i] = -1;
     }
 }
 

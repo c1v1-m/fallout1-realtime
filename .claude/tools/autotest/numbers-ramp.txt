@@ -1,0 +1,90 @@
+# HIT NUMBERS BY STRENGTH (2026-12-15): white on a tough raider, then yellow, orange, red as the blows take more of a weaker one, black for the kill.
+# pad's rumble (from Fallout 2): each blow on him asks for a pulse.
+name numbers-ramp
+map DESERT1.MAP
+seed 5
+duration 28
+dude tile 20100 rot 2
+dude stat AG 10
+dude stat LK 10
+dude hp 400
+dude skill small_guns 200
+dude wield 8
+dude item 29 96
+
+spawn 16777291 20900 rot 5 wield 4 hp 30 hostile
+spawn 16777291 21104 rot 5 wield 4 hp 12 hostile
+
+axis 2600 LT 32767
+axis 3200 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 4600 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 6000 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 7400 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 8800 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 10200 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis +200 LT -32768
+
+axis 11600 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 13000 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 14400 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 15800 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 17200 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 18600 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 20000 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 21400 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 22800 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 24200 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 25600 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+expect hit-number\] .*font=101
+expect hit-number\] .*kill=1 font=101

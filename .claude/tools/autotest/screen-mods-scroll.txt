@@ -1,0 +1,47 @@
+# THE MODS LIST SCROLLS (2026-12-14): longer than the window since "Hit numbers". Shot as it opens, then wrapped to the
+# last rows, then stepped back round to "Hit numbers", switched off and on.
+name screen-mods-scroll
+map DESERT1.MAP
+seed 1
+duration 24
+dude tile 20100 rot 2
+
+open 1000 options
+tap 2200 DOWN
+tap 2700 DOWN
+tap 3200 A
+tap 4600 X
+screen 5400
+tap 5700 UP
+tap 6000 UP
+screen 6500
+tap 6800 UP
+tap 7100 UP
+tap 7400 UP
+tap 7700 UP
+tap 8000 UP
+tap 8300 UP
+tap 8600 UP
+tap 8900 UP
+tap 9200 UP
+tap 9500 UP
+tap 9800 UP
+tap 10100 UP
+tap 10400 UP
+tap 10700 UP
+tap 11000 UP
+tap 11300 UP
+tap 11600 UP
+screen 12400
+tap 12700 LB
+screen 13100
+tap 13500 RB
+tap 13900 B
+tap 15100 B
+tap 16000 B
+note 17500 the world should be back
+
+expect \[FLOW/mods-row\] .*Hit numbers.*Off
+expect \[FLOW/mods-row\] .*Hit numbers.*On
+expect-count 2 \[FLOW/mods-row\]
+expect \[FLOW/autotest\] end why=time .* modal=-1

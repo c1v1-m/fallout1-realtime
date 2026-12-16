@@ -1,0 +1,30 @@
+# THE DODGE COSTS 2 AP, NEVER ON CREDIT (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): a dude with Agility 1
+# has a pool of 5. Three dodges 0.35 s apart: 5 -> 3, 3 -> 1, and the third press finds 1 AP -- refused with the usual
+# buzz, and he does not move. The stick is let go a frame after each press (the slide goes on by itself), so no walk
+# follows a refused one either.
+name dodge-ap
+map DESERT1.MAP
+seed 1
+duration 6
+dude tile 20100 rot 2
+dude stat AG 1
+dude hp 300
+
+spawn 16777291 23300 rot 5 wield 4 hostile
+
+axis 2000 LX 32767
+tap +20 B
+axis +20 LX 0
+axis +330 LX -32767
+tap +20 B
+axis +20 LX 0
+axis +330 LX 32767
+tap +20 B
+axis +20 LX 0
+note +1500 end
+
+# the checks (run.js)
+expect-count 2 \[ACTION/dodge\] n=\d .*cost=2
+expect \[ACTION/dodge-refused\] why=ap ap=[01]
+expect-not \[ACTION/dodge\] n=3
+expect-not \[ACTION/dodge-end\] n=3

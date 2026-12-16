@@ -310,6 +310,7 @@ static void anim_smooth_forget(Object* obj);
 static void anim_smooth_settle(Object* obj, const Rect* before);
 static bool anim_defer_stand(Object* obj);
 static void anim_deferred_stands(bool now);
+static unsigned int anim_clock_now();
 static void anim_note_move_step(Object* obj, int anim, unsigned int time, unsigned int stepMs);
 static bool anim_move_cadence_hold(Object* obj, int anim, unsigned int time);
 static int make_path_func_impl(Object* object, int from, int to, unsigned char* rotations, int a5, PathBuilderCallback* callback);
@@ -3918,7 +3919,7 @@ void object_animate()
 
         Object* object = sad_entry->obj;
 
-        unsigned int time = get_time();
+        unsigned int time = anim_clock_now(); // the world's pace, not the wall's
         if (elapsed_tocks(time, sad_entry->animationTimestamp) < anim_frame_ticks(sad_entry, object)) {
             continue;
         }
@@ -4658,6 +4659,19 @@ static Object* anim_injection_timing_obj = NULL;
 void anim_set_injection_timing(Object* critter)
 {
     anim_injection_timing_obj = critter;
+}
+
+// The critter whose DODGE (combat_rt.cc, rt_dodge_register: the quickstep on B + left stick) is being
+// registered right now, and the slide's length -- the same kind of bracket. compute_tpf gives its
+// ANIM_DODGE_ANIM one frame per two slide lengths: the slide steps the frames itself (see the note
+// there). A miss's dodge (no bracket) keeps the art's own pace.
+static Object* anim_dodge_timing_obj = NULL;
+static float anim_dodge_timing_seconds = 0.0f;
+
+void anim_set_dodge_timing(Object* critter, float seconds)
+{
+    anim_dodge_timing_obj = critter;
+    anim_dodge_timing_seconds = seconds;
 }
 
 // START AN ANIMATION PART WAY IN (2026-10-19, the held-LB heal chain: "kus animace píchnutí znova").
@@ -5765,6 +5779,17 @@ unsigned int compute_tpf(Object* object, int fid)
             }
         }
     }
+    // ⚠️ THE DODGE'S POSE IS STEPPED BY ITS SLIDE (from Fallout 2 Realtime, 2026-11-30). The art is a miss's duck
+    // of 6-7 frames at 8-10 fps, 0.6-0.75 s; the quickstep slides in a quarter of that. A tpf fitted to the slide
+    // did not hold: object_animate steps a sad at most ONE frame per game frame and restarts its wait from that
+    // frame, so a 36 ms frame came out 50 ms at 60 fps and the pose was still at frame 4 of 7 when the slide ended.
+    // So combat_rt's slide sets the frames itself, evenly over the slide, and ends the pose with it. The sad's own
+    // pace is one frame per TWO slide lengths: a bound should nothing step it, and never due before the slide is
+    // over -- at one slide length the sad's first step raced the slide's end and, finding the pose on its last
+    // frame, ended it a frame early (dodge-end why=taken pose=0/0).
+    if (object != NULL && object == anim_dodge_timing_obj && animType == ANIM_DODGE_ANIM && anim_dodge_timing_seconds > 0.0f) {
+        tpf = (unsigned int)ceilf(anim_dodge_timing_seconds * 2000.0f);
+    }
 
     {
         float timeScale = combat_rt_time_scale();
@@ -6067,7 +6092,7 @@ static void anim_smooth_end(Object* obj, float drawnX, float drawnY, unsigned in
     s->elevation = obj->elevation;
     s->fromX = drawnX;
     s->fromY = drawnY;
-    s->t0 = get_time();
+    s->t0 = anim_clock_now(); // the glide runs on the world's clock, slowed with it
 
     // A hair LONGER than the step itself, so the glide is still under way when the next step lands
     // and the motion never pauses on a step boundary. The lag that builds settles at a few percent
@@ -6135,7 +6160,7 @@ static void anim_smooth_settle(Object* obj, const Rect* before)
     sm->elevation = obj->elevation;
     sm->fromX = wx + ox;
     sm->fromY = wy + oy;
-    sm->t0 = get_time();
+    sm->t0 = anim_clock_now();
     sm->dur = ANIM_SETTLE_MS;
     sm->dx = (int)lroundf(ox);
     sm->dy = (int)lroundf(oy);
@@ -6263,7 +6288,7 @@ void anim_smooth_tick()
         return;
     }
 
-    unsigned int now = get_time();
+    unsigned int now = anim_clock_now(); // the clock the glides were stamped with
 
     for (int i = 0; i < anim_smooth_count;) {
         AnimSmooth* s = &(anim_smooth[i]);
@@ -6326,13 +6351,41 @@ void anim_smooth_tick()
     }
 }
 
+// THE ANIMATION CLOCK (from Fallout 2 Realtime, 2026-12-14). Every animation is timed against this clock, not the wall
+// clock: when a frame is due (object_animate), the smooth-movement glides, the stride and cadence holds. It keeps pace
+// with real time except while something slows the world (combat_rt_world_rate: a perfect dodge). Slowing the CLOCK
+// rather than the ticksPerFrame is what slows everything already under way: a swing in the air, a projectile in flight.
+// Every timestamp compared with this clock must come from it (elapsed_tocks refuses a start after its end).
+static double anim_clock_virtual = 0.0; // the clock at anim_clock_real
+static unsigned int anim_clock_real = 0; // get_time() at the last change of rate
+static float anim_clock_rate = 1.0f;
+static bool anim_clock_started = false;
+
+static unsigned int anim_clock_now()
+{
+    unsigned int real = get_time();
+    if (!anim_clock_started) {
+        anim_clock_started = true;
+        anim_clock_real = real;
+        anim_clock_virtual = (double)real;
+    }
+    double now = anim_clock_virtual + (double)(real - anim_clock_real) * anim_clock_rate;
+    float rate = combat_rt_world_rate();
+    if (rate != anim_clock_rate) {
+        anim_clock_virtual = now;
+        anim_clock_real = real;
+        anim_clock_rate = rate;
+    }
+    return (unsigned int)now;
+}
+
 // A leg of a longer move ended (anim_set_end, ANIM_SEQ_DEFER_STAND): leave the body in its stride
 // for now. False when the table is full -- the caller then stands it the old way.
 static bool anim_defer_stand(Object* obj)
 {
     for (int i = 0; i < anim_deferred_count; i++) {
         if (anim_deferred[i].obj == obj) {
-            anim_deferred[i].since = get_time();
+            anim_deferred[i].since = anim_clock_now();
             return true;
         }
     }
@@ -6342,7 +6395,7 @@ static bool anim_defer_stand(Object* obj)
     }
 
     anim_deferred[anim_deferred_count].obj = obj;
-    anim_deferred[anim_deferred_count].since = get_time();
+    anim_deferred[anim_deferred_count].since = anim_clock_now();
     anim_deferred_count++;
     anim_stat_stride_holds++;
     return true;
@@ -6358,7 +6411,7 @@ static void anim_deferred_stands(bool now)
         return;
     }
 
-    unsigned int time = get_time();
+    unsigned int time = anim_clock_now(); // the clock the holds were stamped with
 
     for (int i = 0; i < anim_deferred_count;) {
         Object* obj = anim_deferred[i].obj;

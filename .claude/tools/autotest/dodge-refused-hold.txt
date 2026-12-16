@@ -1,0 +1,45 @@
+# A REFUSED DODGE GIVES B'S HOLD BACK (from Fallout 2 Realtime's review 2026-11-30; F1 port 2026-12-02). B + stick is
+# the dodge, claimed on the press -- but when the dodge cannot happen (staggered, out of AP, winded...) that press used
+# to buzz and nothing more: held, it opened no drug wheel, exactly when a stimpak was wanted. Realtime before the dodge
+# opened the wheel there, and so does a refused dodge's hold now. (Its tap stays spent: the buzz is its answer.)
+#   part 1: a hit's STAGGER (refused why=stagger), B held with the stick pushed -> the drug wheel
+#   part 2: Agility 1 (a pool of 5): two dodges take it to 1, then B held with the stick pushed (refused why=ap) -> the
+#           wheel
+# A knife raider far off makes it a fight. `screen` = the presented frame:   1 the wheel after the stagger   2 after the AP
+name dodge-refused-hold
+map DESERT1.MAP
+seed 1
+duration 10
+dude tile 20100 rot 2
+dude stat AG 1
+dude hp 300
+dude item 40 2
+
+spawn 16777291 23300 rot 5 wield 4 hostile hp 400
+
+# part 1: the stagger at 1.6 s; the stick held right, B HELD inside it; let go over nothing
+stagger 1.6
+axis 1620 LX 32767
+pad +30 B 1
+screen +500
+pad +300 B 0
+axis +50 LX 0
+# part 2: two dodges (5 -> 3 -> 1), then the held one with 1 AP left
+axis 4500 LX 32767
+tap +20 B
+axis +20 LX 0
+axis +330 LX -32767
+tap +20 B
+axis +20 LX 0
+axis +330 LX 32767
+pad +20 B 1
+screen +500
+pad +300 B 0
+axis +50 LX 0
+note +1500 end
+
+# the checks (run.js)
+expect \[ACTION/dodge-refused\] why=stagger
+expect \[ACTION/dodge-refused\] why=ap ap=[01]
+expect-count 2 \[ACTION/dodge\] n=\d .*cost=2
+expect-count 2 \[FLOW/world-hold\] on why=wheel

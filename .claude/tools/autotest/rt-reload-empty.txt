@@ -1,0 +1,20 @@
+# RT on an empty magazine reloads (2026-12-15, his „Yes, all five“): his pistol starts empty with 10mm in the pack;
+# RT held asks for the reload instead of the dry click, and held on it fires once loaded.
+name rt-reload-empty
+map DESERT1.MAP
+seed 1
+duration 10
+cfg rt_reload_empty 1
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+dude wield 8 empty
+dude item 29 24
+spawn 16777291 20900 rot 5 wield 8 item 29 24 hostile
+at 0 idle
+axis 1500 RT 32767
+axis 7000 RT -32768
+
+expect out-of-ammo\] pid=16777216 .*reload=1
+expect reload-ask\] src=rt-empty
+expect attack\] DUDE

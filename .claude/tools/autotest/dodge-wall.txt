@@ -1,0 +1,45 @@
+# THE DODGE INTO A WALL (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): the Boneyard ruins (CITY1), emptied,
+# the dude two hexes north-west of the ruined wall city-hide hides behind (its rows 121-122, columns 105-111); a raider
+# south of the wall makes it a fight. He dodges SOUTH-EAST, toward the wall: the slide crosses one tile and stops at the
+# wall (why=blocked) -- against it, never through it. A second dodge straight into the same wall goes nowhere past his
+# cell's edge. Then he walks off NORTH-WEST on the stick from where he stands. `screen` = the presented frame:
+#   1 mid-dodge   2 against the wall   3 after the second dodge   4 walking off
+name dodge-wall
+map CITY1.MAP
+seed 1
+duration 9
+cleararea 300
+dude tile 23908 rot 2
+dude stat AG 10
+dude hp 300
+
+spawn 16777291 26508 rot 0 wield 4 hostile
+
+# south-east, into the wall
+axis 2000 LX 26200
+axis +0 LY 19700
+tap +40 B
+axis +60 LX 0
+axis +0 LY 0
+screen +40
+screen +500
+# south-east again, straight into the wall he stands against
+axis +600 LX 26200
+axis +0 LY 19700
+tap +40 B
+axis +60 LX 0
+axis +0 LY 0
+screen +500
+# walk off north-west
+axis +500 LX -26200
+axis +0 LY -19700
+screen +350
+axis +250 LX 0
+axis +0 LY 0
+note +800 end
+
+# the checks (run.js)
+expect \[ACTION/dodge-end\] n=1 why=blocked moved=1\.[0-9]+ dist=1 tile=23908->24108
+expect \[ACTION/dodge-end\] n=2 why=blocked moved=0\.[0-9]+ dist=0 tile=24108->24108
+expect-not \[ACTION/dodge-end\] .*->24308
+expect-count 2 \[ACTION/dodge\] n=\d .*cost=2

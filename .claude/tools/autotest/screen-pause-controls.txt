@@ -29,8 +29,9 @@ tap 9400 B
 note 11500 the world should be back
 
 # the checks (run.js)
-# 27 rows in ctrl_lines (BACK hold's run to an exit included), 3 of them blank spacers
-expect \[FLOW/controls-open\] rows=24 size=\d+x\d+
+# 28 rows in ctrl_lines (BACK hold's run to an exit and, since 2026-12-02, B + stick's dodge included), 3 of them
+# blank spacers
+expect \[FLOW/controls-open\] rows=25 size=\d+x\d+
 expect-count 2 \[FLOW/controls-open\]
 expect \[FLOW/controls-closed\] by=b
 expect \[FLOW/controls-closed\] by=y

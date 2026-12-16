@@ -70,6 +70,8 @@ void intface_update_aim_part(int hitLocation);
 // them when it is over, frame-stepped so nothing waits for it. Only when the heal slot has moved out
 // to the side panel (a screen wider than 640). Every frame from combat_rt_update.
 void intface_rt_combat_box_tick(bool engaged, float dt);
+// Wounded companions' HP above the LB quick slot while a fight is on (cfg party_hp_rows; a proposal, default off).
+void intface_party_hp_tick(bool engaged);
 void intface_rt_combat_box_reset();
 void intface_rt_combat_box_invalidate();
 // MODS "Combat box sound": the curtains open/close clunk and the lights chime. Default ON (vanilla).

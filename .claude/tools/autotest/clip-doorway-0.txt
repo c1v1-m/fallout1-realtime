@@ -1,0 +1,21 @@
+# MODS film (2026-12-15, „Yes, film them“): Doorway assist Off -- the Mariposa barracks door (26880, in a
+# wall along col 80); the stick pushed a little beside it. The step mover's row (Free movement off).
+name clip-doorway-0
+map MBSTRG12.MAP
+seed 1
+duration 9
+cfg free_move 0
+cfg door_magnet 0
+cfg combat_taunts 0
+dude elevation 1
+dude tile 26876 rot 2
+dude hp 400
+clip 300 doorway-0 100 60 0
+stickto 400 26884 20
+axis 3400 LX 0
+axis 3400 LY 0
+stickto 3800 26876 20
+axis 6800 LX 0
+axis 6800 LY 0
+
+expect clip-done name=doorway-0 pictures=100 written=1

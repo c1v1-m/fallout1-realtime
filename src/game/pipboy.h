@@ -21,6 +21,11 @@ int pipboy(int intent);
 void pip_init();
 // Hash of all quest global-var values; changes on any quest progress (for autosave).
 unsigned int pipboy_quest_state_hash();
+// The quest line: one line in the message bar when a quest appears in the Pip-Boy or is crossed off.
+// seed = learn the current state silently (a load, the first sight). MODS "Quest line" (cfg quest_line).
+void pipboy_quest_announce(bool seed);
+bool pipboy_get_quest_line();
+void pipboy_set_quest_line(bool on);
 int save_pipboy(DB_FILE* stream);
 int load_pipboy(DB_FILE* stream);
 

@@ -1,0 +1,64 @@
+# THE COMBAT MODE SWITCHES IN THE MIDDLE OF A DODGE, BOTH WAYS (the pause menu's X, MODS "Combat"; one build with the
+# dodge and both modes since 2026-12-14). Out of a fight the dodge is the same in Realtime and in Turn-based, so a switch
+# while he slides changes nothing of it. The run starts in Realtime (the run folder's cfg), and no fight is ever on.
+#   1 Realtime: START ~80 ms into the slide, X (Turn-based), B: the game switches on the first frame after the menu, and
+#     the slide goes on to its two hexes in the other mode
+#   2 Turn-based: a dodge of its own
+#   3 Turn-based: START inside the slide, X (Realtime), B: the same back
+#   4 Realtime: a dodge of its own
+# ⚠️ B is let go before START: the pause menu takes a B still held as it opens for a press of its own (dodge-pause).
+# ⚠️ X writes fallout.cfg (realtime_combat 0, then 1 again): a runner that puts the cfg back, as for tb-pause-switch.
+# `screen` = the presented frame:   1 the pause menu in Realtime (X Turn-based, Y Controls)   2 after X (X Realtime)
+#   3 mid-dodge in Turn-based
+name tb-dodge-switch
+map DESERT1.MAP
+seed 1
+duration 24
+dude tile 20100 rot 2
+dude hp 300
+
+# 1: Realtime -> Turn-based
+axis 2000 LX 32767
+tap 2040 B 20
+axis 2070 LX 0
+tap 2080 START 40
+screen 3000
+tap 3400 X
+screen 4100
+tap 4600 B
+
+# 2: in Turn-based
+axis 7000 LX -32767
+tap 7040 B
+axis 7120 LX 0
+screen 7140
+
+# 3: Turn-based -> Realtime
+axis 9500 LX 32767
+tap 9540 B 20
+axis 9570 LX 0
+tap 9580 START 40
+tap 10900 X
+tap 12000 B
+
+# 4: in Realtime again
+axis 14500 LX -32767
+tap 14540 B
+axis 14620 LX 0
+note 17000 end
+
+expect autotest\] start combat=rt
+expect-count 2 autotest\] modal win=.*options=1
+expect \[FLOW/pause-combat\] value=turn-based by=pause-x
+expect \[FLOW/combat-switch\] to=turn-based
+expect \[FLOW/pause-combat\] value=realtime by=pause-x
+expect \[FLOW/combat-switch\] to=realtime
+expect-count 4 \[ACTION/dodge\] n=[1-4] .*cost=0
+expect-count 4 \[ACTION/dodge-end\] n=[1-4] why=done moved=2\.00 dist=2
+expect-count 4 \[ACTION/dodge-end\]
+expect-not \[ACTION/dodge-refused\]
+expect-not \[COMBAT/tb-begin\]
+expect-not \[FLOW/combat-enter\]
+expect-count 3 autotest\] screen t=
+expect-not \[WARN/(fm-unstick|move-unstick|seg-fail)
+expect \[FLOW/autotest\] end why=time .* modal=-1

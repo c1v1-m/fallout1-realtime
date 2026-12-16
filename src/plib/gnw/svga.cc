@@ -450,8 +450,15 @@ void svga_toggle_fullscreen()
     SDL_SetWindowPosition(gSdlWindow, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 }
 
+// Called with every finished picture, before it goes up (the death rewind records from here, game/death_rewind.cc).
+void (*svga_frame_hook)() = NULL;
+
 void renderPresent()
 {
+    if (svga_frame_hook != NULL) {
+        svga_frame_hook();
+    }
+
     trace_alive(); // the hang watchdog's pulse (game_trace.cc)
 
     SDL_UpdateTexture(gSdlTexture, NULL, gSdlTextureSurface->pixels, gSdlTextureSurface->pitch);

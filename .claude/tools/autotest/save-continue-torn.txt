@@ -1,0 +1,18 @@
+# CONTINUE with the newest slot torn: it says so and offers an older one by name (2026-12-14).
+name save-continue-torn
+map DESERT1.MAP
+seed 1
+duration 14
+dude tile 20100 rot 2
+pad 1000 START 1
+pad 2100 START 0
+copyfile 3500 SAVEGAME\SLOT02\SAVE.DAT SAVEGAME\SLOT01\DESERT1.SAV
+open 4500 continue
+shot +1500
+tap +600 A
+shot +4000
+note +800 end
+
+expect slot-check\] slot=1 why=continue result=torn
+expect continue-torn\] slot=1 .*choice=older
+expect-not load-handler-failed

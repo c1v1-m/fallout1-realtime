@@ -1,0 +1,30 @@
+# A HEAL ASKED FOR MID-DODGE WAITS FOR THE SLIDE (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): the dodge
+# owns the body for its quarter of a second, and a jab cannot register over it -- the drug used to go in at once with no
+# jab at all then (the fallback for a jab that cannot register), so dodge-and-heal skipped the jab's stand-still. LB
+# (the stimpak slot) pressed 60 ms into a dodge: the jab starts the frame the slide is over. A knife raider far off
+# makes it a fight.
+name dodge-heal
+map DESERT1.MAP
+seed 1
+duration 6
+dude tile 20100 rot 2
+dude stat AG 8
+dude hp 300
+dude curhp 150
+dude item 40 2
+
+spawn 16777291 23300 rot 5 wield 4 hostile
+
+axis 2000 LX 32767
+tap +40 B
+axis +60 LX 0
+tap +0 LB
+screen +150
+screen +350
+note +1500 end
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 .*cost=2
+expect \[ACTION/dodge-end\] n=1 why=done
+expect \[ACTION/inject-start\] pid=40
+expect-not \[ACTION/quick-use\] .* jab=0

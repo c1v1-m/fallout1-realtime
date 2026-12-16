@@ -1,0 +1,25 @@
+# SQUAD COMMAND through the harness (F2 port 2026-12-16): HEAL ME (Ian walks over and doses him), EQUIP's best armour,
+# KEEP DISTANCE (Snipe), GO to a tile and FOLLOW back.
+name squad-heal-armor
+map DESERT1.MAP
+seed 1
+duration 14
+dude tile 20100 rot 2
+dude hp 400
+dude curhp 120
+
+spawn 16777292 20900 rot 5 wield 8 item 29 3 item 40 2 item 1 1 party
+
+squad 500 healme all
+squad 5000 armor 16777292
+squad 5500 keepdist all
+squad 6000 go all 21300
+squad 10000 follow all
+note 13000 end
+
+expect squad t=\d+ order=healme who=-1 whoId=-1 arg=-1 ok=1
+expect \[FLOW/medic\] id=\d+ pid=16777292 patient=\d+ self=0 .*why=heal-me
+expect squad t=\d+ order=armor who=16777292 whoId=\d+ arg=-1 ok=1
+expect \[FLOW/party-distance\] id=\d+ pid=16777292 dist=snipe
+expect \[FLOW/squad-post\] set id=\d+ pid=16777292
+expect squad t=\d+ order=follow who=-1 whoId=-1 arg=-1 ok=1

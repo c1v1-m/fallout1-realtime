@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <vector> // the party list a squad order walks (get_all_party_members_objects, Fallout 2)
+
 #include <SDL.h>
 
 #include "game/actions.h"
@@ -16,8 +18,10 @@
 #include "game/combatai.h"
 #include "game/config.h"
 #include "game/critter.h"
+#include "game/death_rewind.h"
 #include "game/display.h"
 #include "game/trait.h"
+#include "game/fight_hud.h"
 #include "game/game.h"
 #include "game/game_trace.h"
 #include "game/gdialog.h" // dialog_active, for the post-conversation NPC hold
@@ -690,9 +694,367 @@ typedef struct RtActor {
     int hint_intent;          // a tactical step just taken (rt_intent_hint), shown while the body acts it out
     const char* hint_why;
     float hint_until;
+    // --- SQUAD ORDERS (Fallout 2 Realtime, 2026-11-11): a companion's COMBAT CONTROL Distance, obeyed in the fight,
+    // and the squad's focus. See the SQUAD ORDERS block above rt_intent_update.
+    int party_dist;            // its Distance this frame (RT_DIST_*); RT_DIST_NONE = no rule (not a party member, F1)
+    int party_dist_logged;     // the Distance last traced ([FLOW/party-distance]); -2 = never
+    float party_wait_since;    // >= 0: it has had a target its Distance will not let it go after, since then
+    Object* party_wait_tgt;    // ...that target (pointer compare only; a new one starts the wait over)
+    Object* party_drop_tgt;    // a target it let go of that its Distance still allowed (too poor a shot): not taken
+    float party_drop_until;    // ...again before this (rt_party_pick), or it would take it up and drop it for ever
+    float party_look_at;       // a held companion's next turn toward what comes (rt_party_hold_look)
+    float party_snipe_at;      // a sniper's next step back (rt_party_snipe_step)
+    int party_leash_logged;    // the distance to the dude its last pull-back line named (rt_party_leash)
+    Object* party_charge_logged; // the target its last party-charge line named
+    float party_charge_stuck_until; // CHARGE's way in is shut: it fights at its weapon's reach until then
+    float focus_check_at;      // the next look at whether it can get at the squad's focus (rt_focus_wanted)
+    bool focus_ok;             // ...and what that look said
+    Object* focus_checked;     // ...about which focus (SQUAD COMMAND: its own or the squad's; compared only)
 } RtActor;
 
 static RtActor rt_actors[RT_MAX_ACTORS];
+
+// --- SQUAD ORDERS: THE DISTANCE NAMES (Fallout 2 Realtime, 2026-11-11) -------------------------------------
+//
+// Fallout 2's COMBAT CONTROL "Distance" (combat_ai_defs.h DistanceMode), named here so this file still builds as
+// Fallout 1's, which has no such setting: there every companion reads RT_DIST_NONE, i.e. no rule at all.
+#define RT_DIST_NONE -1
+#define RT_DIST_STAY_CLOSE 0
+#define RT_DIST_CHARGE 1
+#define RT_DIST_SNIPE 2
+#define RT_DIST_ON_YOUR_OWN 3
+#define RT_DIST_STAY 4
+
+// Vanilla's own numbers. _combat_ai's aiPartyMemberDistances {5, 7, 7, 7, 50000}: how far a party member with
+// nothing to fight may fall behind the dude before it walks back to him -- Stay close 5, Charge / Snipe / On your
+// own 7, Stay never. Stay close's 5 is also _cai_perform_distance_prefs' "back to 5 tiles" and the leash in
+// _ai_move_steps_closer; Snipe backs away from a target nearer than 10 (_cai_perform_distance_prefs).
+#define RT_PARTY_STAY_CLOSE_TILES 5
+#define RT_PARTY_REGROUP_TILES 7
+#define RT_PARTY_SNIPE_TILES 10
+
+// ...and the realtime ones. A Stay-close companion still shooting is pulled back only past the leash plus this
+// slack: a chase leg is four tiles and the dude walks on while it ends, and without the slack the pull-back and the
+// fight took turns every leg (the leash ping-pong). One whose Distance will not let it go after its target gives
+// that target up after RT_PARTY_WAIT_SECONDS. A held one turns toward what comes at most this often; a sniper steps
+// back at most this often (vanilla does it once a turn), a leg of RT_PARTY_SNIPE_LEG tiles at most.
+#define RT_PARTY_LEASH_SLACK 2
+#define RT_PARTY_WAIT_SECONDS 1.5f
+#define RT_PARTY_REPICK_SECONDS 5.0f // a target let go of for too poor a shot is not taken up again before this
+#define RT_PARTY_LOOK_SECONDS 0.7f
+#define RT_PARTY_SNIPE_PAUSE 1.5f
+#define RT_PARTY_SNIPE_LEG 4
+// A charging companion whose way in is shut fights at its weapon's reach this long before it tries to go in again.
+#define RT_PARTY_CHARGE_RETRY_SECONDS 3.0f
+// How often a companion asks again whether it can get at the squad's focus (a pathfinder search).
+#define RT_FOCUS_CHECK_SECONDS 1.0f
+
+// The squad's focus (the ATTACK order): the critter every companion goes for first while it lives. Pointer and
+// identity; the pointer is checked against the registry (rt_in_registry) before it is ever dereferenced, and the
+// erase hook drops it. Reset with the encounter (rt_abandon_encounter): a map change or a load ends it.
+static Object* rt_squad_focus = NULL;
+static int rt_squad_focus_id = -1;
+static int rt_squad_focus_pid = -1;
+
+// The red chevrons over the foci's heads (rt_squad_mark_tick): one over the squad's focus and one over every
+// companion's own (SQUAD COMMAND), each drawn by the tile overlay at its tile's screen spot plus an offset, so a scroll
+// carries it along; `last` is where it was painted. The pointer is only compared: the id and pid are for the trace.
+#define RT_SQUAD_MARKS_MAX 8
+typedef struct RtSquadMark {
+    Object* obj; // whom it sits over; NULL = a free slot (or one whose critter was freed, still to be erased)
+    int id;
+    int pid;
+    bool on; // drawn by the overlay
+    bool painted;
+    int tile;
+    int elev;
+    int ox;
+    int oy;
+    Rect last;
+} RtSquadMark;
+static RtSquadMark rt_marks[RT_SQUAD_MARKS_MAX];
+static int rt_mark_count = 0; // slots in use, painted or still to be erased
+
+// --- SQUAD COMMAND (Fallout 2 Realtime, 2026-11-12, his design "A") ----------------------------------------------
+//
+// His ask of 2026-11-11, „přidej nestřílej a vyléčit mě, změň zbraň, můžu mu i říkat kam má jít?“: LT + A opens the
+// squad command mode (gamepad_ui.cc), and every order it gives lands here -- for every companion at once or for one
+// (`who`). What an order leaves behind lives in two tables keyed by the companion's OBJECT ID: a party member's id is
+// stable ((pid & 0xFFFFFF) + 18000, partyMemberAdd) and is what partyMemberSave itself trusts -- the medic opt-out's
+// rule, never a pointer, which a map change or a load rebuilds.
+//   RtSquadPref   HOW it fights: hold fire and the weapon pick. Saved (the chunk's RTSQ section), kept across maps,
+//                 cleared by a load or a new game (rt_reset_session_state) before the save's own are read.
+//   RtSquadOrder  WHAT it does on this map: its post (GO), its own focus (ATTACK given to it alone), a HEAL ME on its
+//                 way. Never saved; a map change or a load ends all of it (rt_abandon_encounter).
+// Both apply only while the critter is a party member: "wait here" in its dialogue (party_remove) or a companion that
+// walks out keeps its entry and obeys none of it. NO HEALING / HEAL AGAIN (Y in the mode, 2026-11-13) keep nothing in
+// either: they are the dialogue's medic opt-out (rt_medic_optout), saved in the chunk's own list.
+#define RT_SQUAD_MAX 32 // the medic opt-out's size: the party itself is a handful
+
+typedef struct RtSquadPref {
+    int id;
+    bool holdFire; // HOLD FIRE: starts no attack (rt_squad_holds_fire)
+    int weaponPid; // the weapon it was given (the WEAPON wheel); -1 = Auto, the AI's own choice
+    bool weaponLapsed; // ...not usable now (dry, not carried, no art for it): the AI chooses, and said so once
+    bool weaponHopeless; // ...hopeless in this fight (min_to_hit even point blank): the AI chooses till the fight ends
+    // Fallout 1 (no COMBAT CONTROL panel, so no Distance in its AI packets): the Distance FOLLOW / HOLD / CHARGE /
+    // KEEP DISTANCE gave it, kept here and saved with the rest (RTSQ). RT_DIST_NONE = none given = the companion
+    // fights as it always did in Fallout 1. Unused in Fallout 2, whose Distance lives in the packet.
+    int distance;
+} RtSquadPref;
+
+typedef struct RtSquadOrder {
+    int id;
+    int pid; // for the trace
+    Object* obj; // the companion -- compared only
+    // GO: its post. Distance "Stay" at that tile, in a fight and out of one (rt_squad_post_step).
+    int postTile; // -1 = none
+    int postElev;
+    float postSince;
+    float postNoRouteSince; // < 0 = the last walk there had a route
+    float postRetryAt;
+    bool postArrived;
+    bool postKeptLogged; // the "kept" proof line, once a post
+    bool followHeldLogged; // its party script's follow held off (combat_rt_party_follow_held), traced once an order
+    // ATTACK given to this one alone: its own focus, before the squad's.
+    Object* focus;
+    int focusId;
+    int focusPid;
+    bool ignoreSquad; // FOLLOW given to this one alone: the squad's focus does not outrank its leash till its next ATTACK
+    // HEAL ME: on its way to him with its best healing item (rt_squad_heal_step).
+    bool healing;
+    float healSince;
+    float healStuckSince; // < 0 = its last leg was asked for
+    int healLogged; // rt_party_step_to_dude's trace memory
+    bool healWaitLogged;
+    // HOLD FIRE: the last enemy it held its fire at (traced once a target), and when it next looks.
+    Object* fireRefused;
+    float fireCheckAt;
+} RtSquadOrder;
+
+static RtSquadPref rt_squad_prefs[RT_SQUAD_MAX];
+static int rt_squad_pref_count = 0;
+static RtSquadOrder rt_squad_orders[RT_SQUAD_MAX];
+static int rt_squad_order_count = 0;
+
+// The squad command mode is up (gamepad_ui): the world slows down under it and then holds still as under a radial
+// wheel (combat_rt_squad_mode_set_open, rt_squad_slow_rate, rt_world_frozen), and its own drawing rides on top of the
+// world overlay.
+static bool rt_squad_mode_open = false;
+static CombatRtSquadOverlayFn rt_squad_overlay_fn = NULL;
+static CombatRtSquadForgetFn rt_squad_forget_fn = NULL;
+
+// THE WORLD SLOWS DOWN, THEN STOPS (2026-11-12, his pick for the squad command mode: „ten efekt bude nejdříve zpomalení
+// a pak zastavení. prostě prvně se bude zpomalovat 1-3 sekund třeba 1 nebo 2 a pak se zastaví“). The mode does not hold
+// the world still the moment it opens: from that moment the whole world eases from full speed to a standstill over
+// RT_SQUAD_SLOW_SECONDS of real time, and only then holds still, exactly as under a radial wheel (the early return in
+// combat_rt_update, and gamepad_ui suspending the engine's background processes). The mode itself answers the pad from
+// its first frame -- an order given during the slowdown is given at once -- and when it closes the world runs at full
+// speed again at once. LT + D-pad orders (design B) open no mode and slow nothing.
+//
+// ONE RATE FOR THE WHOLE WORLD (rt_squad_slow_rate, exported as combat_rt_world_rate), eased (smoothstep: it lets go
+// gently and settles gently, so the hand-over to the hold is invisible) and floored like rt_aim_slowmo until the hold:
+//   - the combat model: combat_rt_update's dt, right after the limb picker's slow motion (combat_rt_time_scale) --
+//     rt_clock, AP, cooldowns, the AI, the camera's easing, the commit timers;
+//   - every animation: the animation scheduler's own clock runs at this rate (animation.cc anim_clock_now) -- frames,
+//     the smooth-movement glides between steps, the cadence holds -- so a walk, a swing or a projectile already under
+//     way when the mode opened slows too. ⚠️ NOT through compute_tpf: an animation takes its ticksPerFrame when it
+//     starts (only the walk and run steps re-time), so a rate folded in there would leave a swing in the air at full
+//     speed and keep anything started during the slowdown slowed after the mode closed;
+//   - the game clock and its timed events (scripts.cc), which run on in a realtime fight;
+//   - the dude: a walk the stick had going coasts to the stop with everyone else (combat_rt_poll_gamepad) -- the stick
+//     is the mode's cursor now, not his legs.
+#define RT_SQUAD_SLOW_SECONDS 1.5f // the slowdown, in real time: his "1-3 s, say 1 or 2"
+#define RT_SQUAD_SLOW_FLOOR 0.05f // the slowest it runs before the hold -- rt_aim_slowmo's floor: never a zero rate
+#define RT_SQUAD_SLOW_TRACE_MS 100 // a [FLOW/squad-mode] slow line this often while it slows
+static unsigned int rt_squad_slow_since = 0; // get_time() at the mode's opening
+static bool rt_squad_slow_done = false; // the slowdown has run out: the world holds still
+static float rt_squad_slow_rt_open = 0.0f; // rt_clock at the opening, and at the hold (the traces measure from them)
+static float rt_squad_slow_rt_held = 0.0f;
+static unsigned int rt_squad_slow_held_at = 0; // get_time() at the hold
+static unsigned int rt_squad_slow_traced_at = 0; // get_time() of the last slow line
+static float rt_squad_slow_rt_traced = 0.0f; // rt_clock at it
+// The proof for the traces: a critter on the move at the opening (the nearest to the dude), and where it was drawn --
+// relative to the dude's hex, so the camera's easing does not count -- at the last line and at the hold.
+static Object* rt_squad_slow_probe = NULL;
+static int rt_squad_slow_probe_x = 0;
+static int rt_squad_slow_probe_y = 0;
+static int rt_squad_slow_probe_held_x = 0;
+static int rt_squad_slow_probe_held_y = 0;
+// ...and the dude, who coasts on a walk the stick had going (drawn spot, from the hex he stood on at the opening).
+static int rt_squad_slow_dude_ref = -1;
+static int rt_squad_slow_dude_x = 0;
+static int rt_squad_slow_dude_y = 0;
+static float rt_squad_slow_rate();
+
+// combat_rt_squad_can_reach's last answer, kept: the mode asks on a cursor tile change, and the same question twice
+// would cost a pathfinder search twice. `who` is compared only; the dude's tile says the party has not moved since
+// (the world holds still while the mode is up, after its slowdown). Forgotten when the mode opens or closes and with
+// the map.
+static Object* rt_squad_reach_who = NULL;
+static int rt_squad_reach_tile = -1;
+static int rt_squad_reach_from = -1;
+static bool rt_squad_reach_answer = false;
+
+// The world is held still (the early return in combat_rt_update): a radial wheel is up, or the squad command mode's
+// slowdown has run out. While the mode is open its own weapon wheel (WEAPON) follows the mode's slowdown, not a wheel's
+// instant stop -- no other wheel opens over the mode.
+static bool rt_world_frozen()
+{
+    if (rt_squad_mode_open) {
+        return rt_squad_slow_rate() <= 0.0f;
+    }
+    return radial_wheel_is_open();
+}
+
+// The pad belongs to a radial wheel or to the squad command mode -- the mode's from its first frame, its slowdown
+// included: the sticks are the mode's cursor, the buttons its orders (combat_rt_poll_gamepad).
+static bool rt_pad_taken()
+{
+    return radial_wheel_is_open() || rt_squad_mode_open;
+}
+
+static RtSquadPref* rt_squad_pref_find(int id)
+{
+    for (int i = 0; i < rt_squad_pref_count; i++) {
+        if (rt_squad_prefs[i].id == id) {
+            return &rt_squad_prefs[i];
+        }
+    }
+    return NULL;
+}
+
+// Found, or made with the defaults (fire at will, Auto). NULL only when the table is full.
+static RtSquadPref* rt_squad_pref_get(int id)
+{
+    RtSquadPref* p = rt_squad_pref_find(id);
+    if (p == NULL && rt_squad_pref_count < RT_SQUAD_MAX) {
+        p = &rt_squad_prefs[rt_squad_pref_count++];
+        memset(p, 0, sizeof(*p));
+        p->id = id;
+        p->weaponPid = -1;
+        p->distance = RT_DIST_NONE;
+    }
+    return p;
+}
+
+// An entry back on every default says nothing a save needs: dropped, so the table only ever holds decisions.
+static void rt_squad_pref_tidy(int id)
+{
+    for (int i = 0; i < rt_squad_pref_count; i++) {
+        RtSquadPref* p = &rt_squad_prefs[i];
+        if (p->id == id && !p->holdFire && p->weaponPid < 0 && p->distance == RT_DIST_NONE) {
+            rt_squad_prefs[i] = rt_squad_prefs[--rt_squad_pref_count];
+            return;
+        }
+    }
+}
+
+// By the pointer AND the id: the table is this map's, where a companion's object never changes (a map change or a
+// load empties it), and the id rules out a freed companion's address reused by another critter.
+static RtSquadOrder* rt_squad_order_find(Object* c)
+{
+    if (c == NULL) {
+        return NULL;
+    }
+    for (int i = 0; i < rt_squad_order_count; i++) {
+        if (rt_squad_orders[i].obj == c && rt_squad_orders[i].id == c->id) {
+            return &rt_squad_orders[i];
+        }
+    }
+    return NULL;
+}
+
+// Found, or made empty. NULL only when the table is full.
+static RtSquadOrder* rt_squad_order_get(Object* c)
+{
+    RtSquadOrder* o = rt_squad_order_find(c);
+    if (o == NULL && c != NULL && rt_squad_order_count < RT_SQUAD_MAX) {
+        o = &rt_squad_orders[rt_squad_order_count++];
+        memset(o, 0, sizeof(*o));
+        o->id = c->id;
+        o->pid = c->pid;
+        o->obj = c;
+        o->postTile = -1;
+        o->postElev = -1;
+        o->postNoRouteSince = -1.0f;
+        o->focusId = -1;
+        o->focusPid = -1;
+        o->healStuckSince = -1.0f;
+        o->healLogged = -1;
+    }
+    return o;
+}
+
+// Its post's tile, or -1: none, or it is no party member just now (the post waits for it, obeyed by nobody).
+static int rt_squad_post_tile(Object* c)
+{
+    RtSquadOrder* o = rt_squad_order_find(c);
+    if (o == NULL || o->postTile < 0 || !isPartyMember(c)) {
+        return -1;
+    }
+    return o->postTile;
+}
+
+// HOLD FIRE: told to hold its fire, and a party member now.
+static bool rt_squad_holds_fire(Object* c)
+{
+    if (c == NULL || rt_squad_pref_count == 0) {
+        return false;
+    }
+    RtSquadPref* p = rt_squad_pref_find(c->id);
+    return p != NULL && p->holdFire && isPartyMember(c);
+}
+
+static const char* rt_dist_name(int dist)
+{
+    switch (dist) {
+    case RT_DIST_STAY_CLOSE:
+        return "stay-close";
+    case RT_DIST_CHARGE:
+        return "charge";
+    case RT_DIST_SNIPE:
+        return "snipe";
+    case RT_DIST_ON_YOUR_OWN:
+        return "on-your-own";
+    case RT_DIST_STAY:
+        return "stay";
+    case RT_DIST_NONE:
+        return "none";
+    default:
+        return "-";
+    }
+}
+
+// Whether `tgt` is this companion's live focus -- its own (SQUAD COMMAND), else the squad's (the ATTACK order) --
+// which FOLLOW's leash gives way to (SQUAD ORDERS block).
+static bool rt_focus_is_for(const RtActor* a, Object* tgt);
+
+// A tile a companion may walk to under its Distance: Stay walks nowhere, Stay close nowhere farther from the dude
+// than its leash and slack, every other Distance anywhere. The net under the movers a held or following companion
+// could still reach (rt_walk_to, the friendly-fire step): the state machine keeps them out of those already.
+static bool rt_party_tile_ok(const RtActor* a, int tile)
+{
+    if (a == NULL) {
+        return true;
+    }
+    // SQUAD COMMAND: its post is the one tile a companion sent there walks to -- under the post's own Stay too
+    // (rt_squad_post_step walks it there, and back after a flight or a shove).
+    if (a->obj != NULL && tile >= 0 && tile == rt_squad_post_tile(a->obj)) {
+        return true;
+    }
+    if (a->party_dist == RT_DIST_STAY) {
+        return false;
+    }
+    if (a->party_dist == RT_DIST_STAY_CLOSE && obj_dude != NULL && a->obj != NULL
+        && a->obj->elevation == obj_dude->elevation && !rt_focus_is_for(a, a->target)) {
+        return tile_dist(tile, obj_dude->tile) <= RT_PARTY_STAY_CLOSE_TILES + RT_PARTY_LEASH_SLACK;
+    }
+    return true;
+}
+
+// The SQUAD ORDERS block (above rt_intent_update). `reach` < 0: worked out there.
+static bool rt_party_target_allowed(RtActor* a, Object* npc, Object* tgt, int reach = -1);
 
 // --- BALANCE TELEMETRY ---
 //
@@ -772,6 +1134,10 @@ static bool rt_dude_in_fight();
 // last click at t=61.03, he died, loaded, emptied the SMG at t=9.75 and pulled RT 104 times from
 // t=20.71 with not one click -- "předemnou je mutant a může na mě střílet, já na něho ne".
 static float rt_last_no_ammo_click = -1000.0f;
+// MODS "RT reloads empty" (2026-12-15, his pick from the ideas list): the attack on an empty magazine asks for the reload
+// instead of the dry click, when there is ammo in the pack. Default on.
+static bool rt_rt_reload = true;
+static float rt_last_rt_reload = -1000.0f;
 static float rt_refresh_timer = 0.0f;
 
 // Flinch-immunity (anti-stunlock) for the dude -- the RtActor.flinch_accum/immune_until
@@ -1559,6 +1925,14 @@ static int rt_blast_ring = 1;
 #define RT_PID_FLOATING_EYE 16777293
 #define RT_MASTER_GUARD_REACH 30
 static RtActor* rt_actor_of(Object* obj);
+// A critter a script has put on the player's team (a dog that joins him) -- an ally in vanilla's combat without being
+// a party member (from Fallout 2's squad orders). Dereferences `obj`: a live registry object only.
+static bool rt_is_critter(Object* obj);
+static bool rt_on_dudes_team(Object* obj)
+{
+    return obj != NULL && obj_dude != NULL && obj != obj_dude && rt_is_critter(obj)
+        && obj->data.critter.combat.team == obj_dude->data.critter.combat.team;
+}
 static void rt_world_overlay(Rect* rect, int elevation);
 static void rt_tracers_reset();
 static void rt_blast_rings_reset();
@@ -1764,6 +2138,12 @@ static void rt_hex_table_init()
 // dies / leaves. Validated against the actor registry before any dereference so
 // a freed object can never be touched.
 static Object* rt_lock_target = NULL;
+
+// The lock's two marks, ONE PAIR FOR BOTH MODES (only one of them aims at a time, and a switch of the mode may come
+// with LT held): the crosshair on screen is the lock's, not one he set with the mouse, so the lock takes it down; and
+// this hold of LT has aimed already, so it re-aims at enemies only (see the LT code).
+static bool rt_lock_set_crosshair = false;
+static bool rt_lt_hold_aimed = false;
 
 // The target that was locked when the current right-stick PUSH began. Target switching measures from
 // it (rt_directional_lock) and it stays put until the stick comes back home, so one push is one step
@@ -2058,6 +2438,113 @@ static float rt_lock_held = 0.0f;
 
 // Monotonic seconds since combat_rt_init, for event timestamps.
 static float rt_clock = 0.0f;
+
+// --- THE DODGE (from Fallout 2 Realtime: his idea and his pick „postav úskok“ 2026-11-30, here on his „Yes, port
+// it“ 2026-12-02) ----------------------------------------------------------------------------------------------
+//
+// AP are the stamina the fight is bought with, and until this the player had nothing to spend them on
+// to DEFEND himself: a bullet is hitscan after the re-aim, walking drains the pool in two or three
+// seconds, and a stimpak heals over three seconds while he stands in the open. So: B with the left stick
+// pushed is a QUICKSTEP that way (Bloodborne's) -- he MOVES, because stepping out of a melee reach, off a
+// bullet's line or out of a blast is the point:
+//   - RT_DODGE_HEXES in RT_DODGE_SECONDS, moved by the free mover's own core (rt_fm_cross: tile
+//     crossing, blockers stop it, the wall slide, the spatial scripts), with free movement on or off;
+//   - the body plays ANIM_DODGE_ANIM (the art critters use on a miss), its frames stepped through the
+//     slide, as a registered sequence of his own: the engine sees him busy exactly as during vanilla's
+//     miss dodge, and the slide ends it;
+//   - for RT_DODGE_IFRAME_SECONDS every attack that commits on him as a HIT is a miss (rt_dodge_filter)
+//     -- ⚠️ A BLAST TOO (F2 2026-12-02, his „PROČ NEJDE DOdgenout i výbuch tho?“): Souls i-frames take an
+//     explosion, and so do these -- a grenade, a rocket, a charge, a trap, a script's blast (action_explode
+//     asks combat_rt_dodge_spares);
+//   - RT_DODGE_AP from the pool, never on credit; refused while he is down, staggered, winding up his
+//     own attack, or out of breath (the movement latch).
+// ⚠️ OUT OF A FIGHT TOO (F2 2026-12-02, his „nech mě dodgovat i mimo fight“), and free there, as every step out
+// of a fight is (combat_rt_spend_ap) -- in Turn-based as well (2026-12-14, one build with both modes): out of a
+// fight the world is the same one. A TURN-BASED FIGHT HAS NO DODGE, as the original has none: rt_dodge_start
+// refuses it (why=tb), and a fight that opens in the middle of a slide ends it (combat_rt_tb_fight_begin).
+// Facing: towards the LT lock if one is held, otherwise unchanged -- a sidestep, not a run.
+#define RT_DODGE_HEXES 2.0f
+#define RT_DODGE_SECONDS 0.25f
+#define RT_DODGE_IFRAME_SECONDS 0.3f
+#define RT_DODGE_AP 2
+// How long the art may take to show after the registration before "not dodging" means the body was taken.
+#define RT_DODGE_START_GRACE 0.12f
+// A request older than this was made before a frame that never ran (a screen, a frozen world): dropped.
+#define RT_DODGE_REQUEST_STALE_MS 250u
+
+static bool rt_dodge_enabled = true; // MODS "Dodge", cfg dodge (his setting: on)
+static bool rt_dodge_req = false; // asked for (B + stick, or the keyboard's D) and not yet acted on
+static float rt_dodge_req_x = 0.0f; // the stick, screen space (y grows downward)
+static float rt_dodge_req_y = 0.0f;
+static bool rt_dodge_req_key = false; // from the keyboard: the arrows are read when it is acted on
+static unsigned int rt_dodge_req_at = 0;
+static bool rt_dodge_active = false; // the slide is running
+static float rt_dodge_t0 = -1000.0f; // rt_clock it started: the slide and the i-frames run from here
+static bool rt_dodge_broken = false; // a knockdown, a stagger or a script took the body: i-frames over
+static float rt_dodge_dx = 0.0f; // unit screen direction of the slide
+static float rt_dodge_dy = 0.0f;
+static float rt_dodge_hex_px = 32.0f; // screen pixels one hex is along that direction
+static float rt_dodge_done = 0.0f; // hexes of the slide pushed so far
+static int rt_dodge_from_tile = -1;
+// The slide ran into something: it moves no further, but the dodge itself -- the pose, its hold on the body,
+// its i-frames -- runs its full length, as a roll into a wall still is a roll (a one-frame twitch otherwise).
+static bool rt_dodge_stopped = false;
+// Frames the slide has run past RT_DODGE_SECONDS to cover the distance a long frame cut short (rt_dodge_tick); a
+// bound, as each such frame moves a capped cell's push and two hexes need six at the most.
+#define RT_DODGE_OVERRUN_FRAMES 8
+static int rt_dodge_overrun = 0;
+// ⚠️ "FACING UNCHANGED" MEANS THE FACING BEFORE THE STICK MOVED. The stick is pushed a frame or two ahead of B,
+// and in that frame the walk already turns him to the stick -- every dodge from a stand came out facing its own
+// way: a short run, not a sidestep. So the facing he had while the stick rested is kept (combat_rt_poll_gamepad
+// takes it the frame the stick leaves its rest), and a dodge pressed within RT_DODGE_FACE_GRACE of that push
+// turns him back to it. Walked longer than that, he is facing where he was going, and that is kept.
+#define RT_DODGE_FACE_GRACE 0.25f
+static float rt_stick_moved_since = -1.0f; // rt_clock the stick left its rest; -1 while it rests
+static int rt_stick_rest_rot = -1;
+static int rt_dodge_serial = 0; // dodges this session, for the trace
+
+// THE PERFECT DODGE (2026-12-14, his „Ano, postav“): the perk PERK_PERFECT_DODGE. An attack that would have hit him
+// in the first RT_PERFECT_DODGE_SECONDS of a dodge slows the world for RT_PERFECT_SLOW_MS of real time and gives the
+// dodge's AP back, once per dodge. The whole world slows at one rate, through combat_rt_update's dt and the
+// animations' own clock (combat_rt_world_rate) -- never through compute_tpf, which only reaches what starts later.
+#define RT_PERFECT_DODGE_SECONDS 0.15f
+#define RT_PERFECT_SLOW_MS 600u
+#define RT_PERFECT_SLOW_OUT_MS 150u // the last of it, easing back to full speed
+#define RT_PERFECT_SLOW_RATE 0.4f
+static int rt_dodge_paid = 0; // the AP the last dodge took (0 out of a fight)
+static int rt_perfect_serial = -1; // the last dodge that was a perfect one
+static bool rt_perfect_slow = false;
+static unsigned int rt_perfect_slow_at = 0; // get_time()
+
+static float rt_perfect_rate()
+{
+    if (!rt_perfect_slow) {
+        return 1.0f;
+    }
+    unsigned int ms = get_time() - rt_perfect_slow_at;
+    if (ms >= RT_PERFECT_SLOW_MS) {
+        rt_perfect_slow = false;
+        return 1.0f;
+    }
+    unsigned int left = RT_PERFECT_SLOW_MS - ms;
+    if (left >= RT_PERFECT_SLOW_OUT_MS) {
+        return RT_PERFECT_SLOW_RATE;
+    }
+    return 1.0f - (1.0f - RT_PERFECT_SLOW_RATE) * (float)left / (float)RT_PERFECT_SLOW_OUT_MS;
+}
+
+// The slide owns his body: nothing else moves or poses him until it ends.
+static bool rt_dodge_owns_body()
+{
+    return rt_dodge_active;
+}
+
+// Attacks committing on him now miss, blasts included.
+static bool rt_dodge_iframes_on()
+{
+    return rt_dodge_t0 > -999.0f && !rt_dodge_broken && rt_clock >= rt_dodge_t0
+        && rt_clock - rt_dodge_t0 <= RT_DODGE_IFRAME_SECONDS;
+}
 
 // ⚠️ A STIMPAK HEALS OVER TIME IN A FIGHT (2026-10-19, "přijde mi že jsem ho mohl spamovat a vyléčit se
 // na max"; his picks "Léčení postupně" and then "Sčítají se, větší = rychlejší"). trace_2026-10-19_204959
@@ -2890,6 +3377,11 @@ static bool rt_sync_weapon_fid(Object* npc)
     return true;
 }
 
+// SQUAD COMMAND: the weapon a companion was given (the WEAPON wheel) when it can use it right now, else NULL -- the
+// AI's own choice; and the wield that puts an item in its hand. Both live in the squad command block.
+static Object* rt_squad_pin_item(Object* npc);
+static bool rt_squad_wield(RtActor* a, Object* npc, Object* item, const char* why);
+
 static void rt_ensure_weapon_drawn(RtActor* a)
 {
     Object* npc = a->obj;
@@ -2917,6 +3409,20 @@ static void rt_ensure_weapon_drawn(RtActor* a)
     // hand test, because everything below (the wield and the pose stamp alike) needs an idle
     // critter, and latching while it walks would settle for whatever it happened to hold.
     if (anim_busy(npc) != 0) {
+        return;
+    }
+
+    // SQUAD COMMAND: THE WEAPON HE GAVE IT, NOT THE AI's PICK (2026-11-12, his design "A": „změň zbraň“). A companion
+    // keeps to it while it carries it and can fire it -- no switching by skill below. Out of ammo with none to load,
+    // or gone from its pack, rt_squad_pin_item says NULL and the AI chooses as ever (the weapon step says so once).
+    Object* pin = rt_squad_pin_item(npc);
+    if (pin != NULL) {
+        if (inven_right_hand(npc) != pin) {
+            rt_squad_wield(a, npc, pin, "draw");
+            return; // let the take-out play; the pose is checked next frame
+        }
+        a->weapon_checked = rt_sync_weapon_fid(npc);
+        a->checked_hand = inven_right_hand(npc);
         return;
     }
 
@@ -4203,6 +4709,13 @@ static bool rt_is_cancelable_reaction(Object* critter)
         return false;
     }
 
+    // ⚠️ THE DUDE'S OWN DODGE WEARS THE SAME ART, AND IT IS NOT A REACTION. While its slide runs it owns
+    // him: a move does not cut it, his attack waits for it, and an enemy does not hold its swing as for a
+    // flinch -- its blow meets the dodge's i-frames at the commit (rt_dodge_filter).
+    if (critter == obj_dude && rt_dodge_owns_body()) {
+        return false;
+    }
+
     int anim = FID_ANIM_TYPE(critter->fid);
     return anim == ANIM_HIT_FROM_FRONT
         || anim == ANIM_HIT_FROM_BACK
@@ -4358,7 +4871,9 @@ static void rt_update_flinch_state(Object* o, float dt)
     // threshold -- 0 immunity windows in the trace). Dodge is a pure cosmetic miss reaction, so
     // once the window opens action_suppress_miss_dodge drops it too and the player can act.
     int anim = FID_ANIM_TYPE(o->fid);
-    if (anim == ANIM_HIT_FROM_FRONT || anim == ANIM_HIT_FROM_BACK || anim == ANIM_DODGE_ANIM) {
+    // (His own dodge is not a miss the enemies landed on him: it does not count toward the stunlock.)
+    bool ownDodge = o == obj_dude && rt_dodge_owns_body();
+    if (!ownDodge && (anim == ANIM_HIT_FROM_FRONT || anim == ANIM_HIT_FROM_BACK || anim == ANIM_DODGE_ANIM)) {
         *accum += dt;
         if (*accum >= rt_flinch_threshold(o)) {
             float recov = rt_flinch_recovery(o);
@@ -6826,6 +7341,72 @@ static bool rt_do_step_back(Object* npc)
 // older save ends before the tag and simply keeps the full pool it always had.
 #define RT_SAVE_AP_TAG 0x52544150 // 'RTAP'
 #define RT_SAVE_QS_TAG 0x52545153 // 'RTQS' -- the LB / RB quick-slot bindings (gamepad_ui), 2026-10-15
+// 'RTPK' -- the rank of Perfect Dodge, our own perk (2026-12-14): the original's perk table in a save has no room for it
+#define RT_SAVE_PERK_TAG 0x5254504B
+// From here on SECTIONS, as in Fallout 2 (2026-12-14): tag, version, length, then that many bytes -- one this build
+// does not know is skipped by its length -- and RTND at the end.
+#define RT_SAVE_PARTY_TAG 0x52545042 // 'RTPB' -- every companion, whole (party.cc). The last section before RTND
+#define RT_SAVE_END_TAG 0x52544E44 // 'RTND'
+// 'RTSQ' -- SQUAD COMMAND (from Fallout 2, 2026-12-16): each companion's hold fire, weapon pick and -- Fallout 1's own,
+// with no COMBAT CONTROL -- the Distance an order gave it, by object id. A section, before RTPB. Fallout 2's record is
+// 12 bytes (id, flags, weapon pid); ours adds the Distance, and the record size written lets either skip what it does
+// not know.
+#define RT_SAVE_SQUAD_TAG 0x52545351
+#define RT_SQUAD_FLAG_HOLD_FIRE 1
+#define RT_SQUAD_HEADER_BYTES 8 // count, record size
+#define RT_SQUAD_RECORD_BYTES 16 // id, flags, weapon pid, distance
+#define RT_SQUAD_RECORD_MIN_BYTES 12
+#define RT_SAVE_SECTION_VERSION 1
+#define RT_SAVE_SECTION_MAX_BYTES (4 * 1024 * 1024)
+#define RT_SAVE_MAX_SECTIONS 16
+
+// RTSQ at load (SQUAD COMMAND): each companion's hold fire, weapon pick and Distance, as saved. Kept by id whether or
+// not that companion is in the party now (they apply only while it is). The caller seeks past the section after.
+static void rt_squad_section_read(DB_FILE* stream, int len)
+{
+    int count;
+    int recordBytes;
+    if (len < RT_SQUAD_HEADER_BYTES || db_freadInt(stream, &count) == -1 || db_freadInt(stream, &recordBytes) == -1) {
+        return;
+    }
+    if (count < 0 || count > RT_SQUAD_MAX || recordBytes < RT_SQUAD_RECORD_MIN_BYTES || recordBytes > 64
+        || RT_SQUAD_HEADER_BYTES + count * recordBytes > len) {
+        trace_event(TRACE_WARN, "rt-chunk", "bad-squad count=%d record=%d len=%d", count, recordBytes, len);
+        return;
+    }
+    int holders = 0;
+    int pins = 0;
+    int dists = 0;
+    for (int i = 0; i < count; i++) {
+        long recordAt = db_ftell(stream);
+        int id;
+        int flags;
+        int weaponPid;
+        int distance = RT_DIST_NONE;
+        if (db_freadInt(stream, &id) == -1 || db_freadInt(stream, &flags) == -1 || db_freadInt(stream, &weaponPid) == -1
+            || (recordBytes >= 16 && db_freadInt(stream, &distance) == -1)) {
+            return;
+        }
+        if (recordAt < 0 || db_fseek(stream, recordAt + recordBytes, SEEK_SET) != 0) {
+            return;
+        }
+        if (distance < RT_DIST_NONE || distance > RT_DIST_STAY) {
+            distance = RT_DIST_NONE;
+        }
+        RtSquadPref* p = rt_squad_pref_get(id);
+        if (p == NULL) {
+            break;
+        }
+        p->holdFire = (flags & RT_SQUAD_FLAG_HOLD_FIRE) != 0;
+        p->weaponPid = weaponPid >= 0 ? weaponPid : -1;
+        p->distance = distance;
+        holders += p->holdFire ? 1 : 0;
+        pins += p->weaponPid >= 0 ? 1 : 0;
+        dists += p->distance != RT_DIST_NONE ? 1 : 0;
+        rt_squad_pref_tidy(id);
+    }
+    trace_event(TRACE_STATE, "squad-load", "saved=%d holdFire=%d weapons=%d distances=%d", count, holders, pins, dists);
+}
 
 int combat_rt_medic_optout_save(DB_FILE* stream)
 {
@@ -6853,6 +7434,54 @@ int combat_rt_medic_optout_save(DB_FILE* stream)
     if (db_fwriteInt(stream, RT_SAVE_QS_TAG) == -1
         || db_fwriteInt(stream, gamepad_ui_quick_slot_get(0)) == -1
         || db_fwriteInt(stream, gamepad_ui_quick_slot_get(1)) == -1) {
+        return -1;
+    }
+
+    // Perfect Dodge's rank, appended the same way.
+    if (db_fwriteInt(stream, RT_SAVE_PERK_TAG) == -1
+        || db_fwriteInt(stream, perk_level(PERK_PERFECT_DODGE)) == -1) {
+        return -1;
+    }
+
+    // RTSQ -- SQUAD COMMAND: hold fire, the weapon pick and the Distance of each companion that has one, by object id
+    // (a party member's id is stable across maps and loads). Always written, empty when nobody has one.
+    if (db_fwriteInt(stream, RT_SAVE_SQUAD_TAG) == -1
+        || db_fwriteInt(stream, RT_SAVE_SECTION_VERSION) == -1
+        || db_fwriteInt(stream, RT_SQUAD_HEADER_BYTES + rt_squad_pref_count * RT_SQUAD_RECORD_BYTES) == -1
+        || db_fwriteInt(stream, rt_squad_pref_count) == -1
+        || db_fwriteInt(stream, RT_SQUAD_RECORD_BYTES) == -1) {
+        return -1;
+    }
+    for (int i = 0; i < rt_squad_pref_count; i++) {
+        const RtSquadPref* p = &rt_squad_prefs[i];
+        if (db_fwriteInt(stream, p->id) == -1
+            || db_fwriteInt(stream, p->holdFire ? RT_SQUAD_FLAG_HOLD_FIRE : 0) == -1
+            || db_fwriteInt(stream, p->weaponPid) == -1
+            || db_fwriteInt(stream, p->distance) == -1) {
+            return -1;
+        }
+    }
+    trace_event(TRACE_STATE, "squad-save", "n=%d", rt_squad_pref_count);
+
+    // RTPB -- every companion, whole (partyMemberBackupWrite). The length is patched in once they are written.
+    long lengthAt = -1;
+    if (db_fwriteInt(stream, RT_SAVE_PARTY_TAG) == -1
+        || db_fwriteInt(stream, RT_SAVE_SECTION_VERSION) == -1
+        || (lengthAt = db_ftell(stream)) < 0
+        || db_fwriteInt(stream, 0) == -1
+        || partyMemberBackupWrite(stream) == -1) {
+        return -1;
+    }
+    long endAt = db_ftell(stream);
+    if (endAt < 0 || db_fseek(stream, lengthAt, SEEK_SET) != 0
+        || db_fwriteInt(stream, (int)(endAt - lengthAt - 4)) == -1
+        || db_fseek(stream, endAt, SEEK_SET) != 0) {
+        return -1;
+    }
+
+    if (db_fwriteInt(stream, RT_SAVE_END_TAG) == -1
+        || db_fwriteInt(stream, RT_SAVE_SECTION_VERSION) == -1
+        || db_fwriteInt(stream, 0) == -1) {
         return -1;
     }
     return 0;
@@ -6918,6 +7547,39 @@ int combat_rt_medic_optout_load(DB_FILE* stream)
     gamepad_ui_quick_slot_set(0, lbPid);
     gamepad_ui_quick_slot_set(1, rbPid);
     trace_event(TRACE_STATE, "quick-slots-restore", "lb=%d rb=%d", lbPid, rbPid);
+
+    // Perfect Dodge, if this save has it (perk_load, earlier in the load, left it at 0).
+    int perkTag;
+    int rank;
+    if (db_freadInt(stream, &perkTag) == -1 || perkTag != RT_SAVE_PERK_TAG || db_freadInt(stream, &rank) == -1) {
+        return 0;
+    }
+    perk_set_level(PERK_PERFECT_DODGE, rank == 1 ? 1 : 0);
+    trace_event(TRACE_STATE, "perfect-dodge-restore", "rank=%d", rank);
+
+    // The sections. Anything that does not add up ends the chunk with the defaults kept.
+    for (int s = 0; s < RT_SAVE_MAX_SECTIONS; s++) {
+        int secTag;
+        int secVersion;
+        int secLen;
+        if (db_freadInt(stream, &secTag) == -1 || db_freadInt(stream, &secVersion) == -1
+            || db_freadInt(stream, &secLen) == -1 || secLen < 0 || secLen > RT_SAVE_SECTION_MAX_BYTES
+            || secTag == RT_SAVE_END_TAG) {
+            return 0;
+        }
+        long secEnd = db_ftell(stream) + secLen;
+        if (secTag == RT_SAVE_SQUAD_TAG && secVersion == RT_SAVE_SECTION_VERSION) {
+            rt_squad_section_read(stream, secLen);
+        }
+        if (secTag == RT_SAVE_PARTY_TAG && secVersion == RT_SAVE_SECTION_VERSION) {
+            if (partyMemberBackupRead(stream, secLen) < 0) {
+                trace_event(TRACE_WARN, "rt-chunk", "bad-party-section len=%d", secLen);
+            }
+        }
+        if (db_fseek(stream, secEnd, SEEK_SET) != 0) {
+            return 0;
+        }
+    }
     return 0;
 }
 
@@ -7045,36 +7707,15 @@ static void rt_medic_consume(Object* medic, Object* item)
     }
 }
 
-// One healing action. Returns true when it consumed this actor's beat (so the caller skips the
-// attack FSM this frame), false when there was nothing to do.
-//
-// Costs the same RT_MEDIC_AP_COST vanilla charges, and pays it out of the same pool attacks spend --
-// so patching someone up genuinely trades against shooting, which is the whole reason it is
-// interesting rather than free healing.
-static bool rt_try_medic(RtActor* a, Object* npc)
+// One dose from `npc` to `patient` -- the drug, or a kit's skill roll -- with its AP, the medic cooldown, the
+// animation and the trace. Shared by the medic beat (rt_try_medic) and HEAL ME (rt_squad_heal_step), which asks for it
+// past the beat's threshold, cooldown and "stop patching me up" because he asked. False = the drug was refused
+// (nothing spent, the item kept).
+static bool rt_medic_dose(RtActor* a, Object* npc, Object* patient, Object* item, RtHealKind kind, const char* why)
 {
-    if (!rt_medic_enabled || a->ap < RT_MEDIC_AP_COST || rt_clock < a->heal_next_at) {
-        return false;
-    }
-    if (critter_body_type(npc) != BODY_TYPE_BIPED) {
-        return false; // ai_check_drugs' own gate: no rat is opening a first aid kit
-    }
-
-    // Item first: most critters carry nothing, and bailing here skips the patient search entirely.
-    // rt_medic_patient scans every registered actor, and this runs per actor per frame.
-    RtHealKind kind;
-    Object* item = rt_find_healing_item(npc, &kind);
-    if (item == NULL) {
-        return false;
-    }
-
-    Object* patient = rt_medic_patient(npc);
-    if (patient == NULL) {
-        return false;
-    }
-
     int healed = 0;
     bool consumed = false;
+    int itemPid = item->pid; // the trace below runs after the item may have been destroyed
 
     if (kind == RT_HEAL_DRUG) {
         // item_d_take_drug applies the drug's whole stat package to the PATIENT (it takes the
@@ -7093,9 +7734,22 @@ static bool rt_try_medic(RtActor* a, Object* npc)
         healed = -1; // the drug's own tables decide; nothing meaningful to report here
     } else {
         int skill = item->pid == PROTO_ID_DOCTORS_BAG ? SKILL_DOCTOR : SKILL_FIRST_AID;
+        int critBonus = 20;
+#if FALLOUT_RT_GAME == 2
+        // Fallout 2's own two kits (proto_instance.cc): the Paramedic's Bag is a Doctor's roll, the Field Medic kit a
+        // First Aid one, both at +40 to the critical. Only HEAL ME's picker hands one over (rt_squad_heal_item); the
+        // medic beat's rt_find_healing_item still knows the Fallout 1 two alone.
+        if (item->pid == PROTO_ID_PARAMEDICS_BAG) {
+            skill = SKILL_DOCTOR;
+            critBonus = 40;
+        } else if (item->pid == PROTO_ID_FIELD_MEDIC_FIRST_AID_KIT) {
+            skill = SKILL_FIRST_AID;
+            critBonus = 40;
+        }
+#endif
         int howMuch = 0;
         int roll = skill_result(npc, skill,
-            stat_level(npc, STAT_CRITICAL_CHANCE) + 20, &howMuch);
+            stat_level(npc, STAT_CRITICAL_CHANCE) + critBonus, &howMuch);
 
         if (roll == ROLL_SUCCESS || roll == ROLL_CRITICAL_SUCCESS) {
             healed = roll_random(1, 5);
@@ -7130,13 +7784,44 @@ static bool rt_try_medic(RtActor* a, Object* npc)
     }
 
     trace_event(TRACE_FLOW, "medic",
-        "id=%d pid=%d patient=%d self=%d kind=%d item=%d healed=%d consumed=%d hp=%d/%d ap=%d t=%.2f",
-        npc->id, npc->pid, patient->id, patient == npc ? 1 : 0, (int)kind, item->pid,
+        "id=%d pid=%d patient=%d self=%d kind=%d item=%d healed=%d consumed=%d hp=%d/%d ap=%d t=%.2f why=%s",
+        npc->id, npc->pid, patient->id, patient == npc ? 1 : 0, (int)kind, itemPid,
         healed, consumed ? 1 : 0,
         stat_level(patient, STAT_CURRENT_HIT_POINTS), stat_level(patient, STAT_MAXIMUM_HIT_POINTS),
-        a->ap, rt_clock);
+        a->ap, rt_clock, why);
 
     return true;
+}
+
+// One healing action. Returns true when it consumed this actor's beat (so the caller skips the
+// attack FSM this frame), false when there was nothing to do.
+//
+// Costs the same RT_MEDIC_AP_COST vanilla charges, and pays it out of the same pool attacks spend --
+// so patching someone up genuinely trades against shooting, which is the whole reason it is
+// interesting rather than free healing.
+static bool rt_try_medic(RtActor* a, Object* npc)
+{
+    if (!rt_medic_enabled || a->ap < RT_MEDIC_AP_COST || rt_clock < a->heal_next_at) {
+        return false;
+    }
+    if (critter_body_type(npc) != BODY_TYPE_BIPED) {
+        return false; // ai_check_drugs' own gate: no rat is opening a first aid kit
+    }
+
+    // Item first: most critters carry nothing, and bailing here skips the patient search entirely.
+    // rt_medic_patient scans every registered actor, and this runs per actor per frame.
+    RtHealKind kind;
+    Object* item = rt_find_healing_item(npc, &kind);
+    if (item == NULL) {
+        return false;
+    }
+
+    Object* patient = rt_medic_patient(npc);
+    if (patient == NULL) {
+        return false;
+    }
+
+    return rt_medic_dose(a, npc, patient, item, kind, "beat");
 }
 
 static bool rt_shot_blocked(Object* npc, Object* target, int hitMode)
@@ -7361,6 +8046,8 @@ static void rt_idle_look_around(RtActor* a, Object* npc, Object* tgt)
 
     static const int steps[4] = { -2, -1, 1, 2 };
     int rotation = (npc->rotation + steps[roll_random(0, 3)] + ROTATION_COUNT) % ROTATION_COUNT;
+    trace_event(TRACE_FLOW, "look-around", "id=%d pid=%d rot=%d->%d dist=%d t=%.2f", npc->id, npc->pid, npc->rotation, rotation,
+        obj_dist(npc, tgt), rt_clock);
     rt_look_set_rotation(npc, rotation);
     a->look_next_at = rt_clock + 2.5f + roll_random(0, 25) * 0.1f;
 }
@@ -7846,7 +8533,15 @@ static bool rt_do_attack(Object* attacker, Object* defender, int hitMode, int hi
         // An empty weapon silently refuses to fire every frame, so the player can't
         // tell why their shots do nothing (the target never reacts because nothing is
         // actually fired). Nudge them to reload -- throttled so it doesn't spam.
-        if (attacker == obj_dude && badShot == COMBAT_BAD_SHOT_NO_AMMO) {
+        if (attacker == obj_dude && badShot == COMBAT_BAD_SHOT_NO_AMMO && rt_rt_reload && intface_can_reload_weapon()) {
+            // Held RT asks every frame: one ask per half second, and none while the reload runs. Held on, it fires again
+            // once the magazine is full.
+            if (rt_clock - rt_last_rt_reload >= 0.5f && !combat_rt_is_reloading(obj_dude)) {
+                rt_last_rt_reload = rt_clock;
+                trace_event(TRACE_COMBAT, "out-of-ammo", "pid=%d hm=%d reload=1 t=%.2f", attacker->pid, hitMode, rt_clock);
+                gamepad_ui_request_reload("rt-empty");
+            }
+        } else if (attacker == obj_dude && badShot == COMBAT_BAD_SHOT_NO_AMMO) {
             if (rt_clock - rt_last_no_ammo_click >= 1.0f) {
                 rt_last_no_ammo_click = rt_clock;
                 // Play the weapon's empty "click" so the player HEARS they're dry --
@@ -8518,6 +9213,10 @@ static bool rt_free_move = false; // cfg free_move / MODS row "Free movement"
 // free mover integrates a velocity and cannot work without it.
 static float rt_frame_dt = 0.0f;
 static bool rt_fm_active = false; // we are driving the body this frame
+// The heading and gait the stick last drove him at -- what he coasts on under the squad command mode's slowdown,
+// when the stick has become the mode's cursor (combat_rt_poll_gamepad).
+static float rt_fm_last_angle = 0.0f;
+static bool rt_fm_last_run = false;
 static float rt_fm_x = 0.0f; // sub-pixel position, of which obj->x/y is the rounded shadow
 static float rt_fm_y = 0.0f;
 static float rt_fm_frame = 0.0f; // walk-cycle accumulator, in frames
@@ -8587,6 +9286,121 @@ static int rt_fm_facing_for(float angle)
 
     rt_fm_facing = best;
     return rt_hex_ccw[best];
+}
+
+// THE MOVEMENT CORE: one frame's push of (*mx, *my) pixels from rt_fm_x/y. Crosses at most one cell
+// (the exact neighbour, else either axis alone -- the wall slide), stops at anything that blocks, and
+// leaves the body inside its own cell in *nx/*ny (pixels from the tile it ends on). The push is capped
+// in place, so the caller sees what was really asked. Returns the tile it crossed into, or -1: the
+// caller fires the spatial scripts with it, LAST (see the end of rt_fm_drive).
+// Factored out of rt_fm_drive unchanged (the dodge, 2026-12-02, as Fallout 2 Realtime did it 2026-11-30) so the
+// dodge (rt_dodge_tick) moves the body through the very same crossing, blocking and wall rules as a walk does.
+static int rt_fm_cross(float* mx, float* my, float* nx, float* ny, float angle, Rect* dirty, bool* haveDirty)
+{
+    Rect r;
+    float ci;
+    float cj;
+
+    // One cell per frame, whatever dt says. A frame spike (a load, a menu, a breakpoint) must not
+    // teleport the body through a wall the crossing test below never gets to see.
+    float step = sqrtf(*mx * *mx + *my * *my);
+    if (step > RT_FM_MAX_STEP_PX) {
+        *mx *= RT_FM_MAX_STEP_PX / step;
+        *my *= RT_FM_MAX_STEP_PX / step;
+    }
+
+    *nx = rt_fm_x + *mx;
+    *ny = rt_fm_y + *my;
+
+    // ⚠️⚠️ SPATIAL SCRIPTS. Set when this frame moves him to a new tile, and fired at the very END of
+    // rt_fm_drive -- see the note there. THE BUG IT FIXES IS NOT SMALL: spatial scripts are
+    // triggered from exactly ONE place in the engine, anim_bk, immediately after object_move changes
+    // a tile. Free movement never goes through object_move -- it re-anchors obj->tile itself -- so
+    // from the moment it was switched on, NOT ONE SPATIAL SCRIPT IN THE GAME HAD FIRED. Triggers,
+    // ambushes, cutscene hexes, and the Glow elevator, which is a spatial script and not a door at
+    // all: the script (ELEV6.INT, disassembled) is "if script_action == 2 (SPATIAL) and source is
+    // the dude, metarule(ELEVATOR)". Pressing A on the elevator door only ever animated the door,
+    // which is exactly what he saw, over and over: "zase zavře dveře".
+    int spatialTile = -1;
+
+    rt_fm_cell(*nx, *ny, &ci, &cj);
+
+    // ⚠️ FLOOR, NOT ROUND. The cell is [-0.5, +0.5): a crossing leaves a residual of exactly -0.5 on
+    // that axis, and rounding (which goes away from zero) would read that as "you are a cell to the
+    // WEST now" and send the body straight back -- a ping-pong across every boundary it touches.
+    int di = (int)floorf(ci + 0.5f);
+    int dj = (int)floorf(cj + 0.5f);
+
+    if (di != 0 || dj != 0) {
+        // The exact neighbour first -- a diagonal is ONE step, and walking it as E-then-NW would
+        // test the corner tile and refuse a gap that is actually open. Then each axis ALONE, and
+        // that fallback is the whole of wall sliding: push south-west into a wall that only blocks
+        // the south-east axis and the west half of the push still goes through, so you slide along
+        // the wall instead of sticking to it.
+        int tries[3][2] = { { di, dj }, { di, 0 }, { 0, dj } };
+        bool crossed = false;
+
+        for (int t = 0; t < 3 && !crossed; t++) {
+            int ai = tries[t][0];
+            int aj = tries[t][1];
+            if (ai == 0 && aj == 0) {
+                continue;
+            }
+
+            int rot = rt_fm_rot(ai, aj);
+            if (rot < 0) {
+                continue;
+            }
+
+            int dest = tile_num_in_direction(obj_dude->tile, rot, 1);
+            if (!hexGridTileIsValid(dest) || obj_blocking_at(obj_dude, dest, map_elevation) != NULL) {
+                continue;
+            }
+
+            obj_move_to_tile(obj_dude, dest, map_elevation, &r);
+            *dirty = r;
+            *haveDirty = true;
+
+            *nx -= (float)off_tile[0][rot];
+            *ny -= (float)off_tile[1][rot];
+            crossed = true;
+            spatialTile = dest;
+        }
+
+        // Nothing at all got through: the body is jammed into a corner. Rate-limited, because a
+        // held stick would otherwise log it sixty times a second -- and it is the signature to
+        // grep for if he reports being stuck on something he should have slid past.
+        if (!crossed) {
+            static float rt_fm_blocked_traced = -1.0f;
+            if (rt_clock - rt_fm_blocked_traced >= 0.5f) {
+                rt_fm_blocked_traced = rt_clock;
+                int rot = rt_fm_rot(di, dj);
+                Object* blocker = rot >= 0
+                    ? obj_blocking_at(obj_dude, tile_num_in_direction(obj_dude->tile, rot, 1), map_elevation)
+                    : NULL;
+                trace_event(TRACE_INPUT, "fm-stuck", "di=%d dj=%d rot=%d tile=%d blockerPid=%d ang=%.0f t=%.2f",
+                    di, dj, rot, obj_dude->tile, blocker != NULL ? blocker->pid : -1, angle, rt_clock);
+            }
+        }
+    }
+
+    // Always: the body may never end a frame outside its own cell, whether it crossed, slid or was
+    // stopped dead. Pressed against a wall it sits at the boundary -- half a tile out, which is the
+    // sprite standing against the wall rather than inside it.
+    rt_fm_cell(*nx, *ny, &ci, &cj);
+    if (ci > 0.4999f) {
+        ci = 0.4999f;
+    } else if (ci < -0.5f) {
+        ci = -0.5f;
+    }
+    if (cj > 0.4999f) {
+        cj = 0.4999f;
+    } else if (cj < -0.5f) {
+        cj = -0.5f;
+    }
+    rt_fm_pixels(ci, cj, nx, ny);
+
+    return spatialTile;
 }
 
 // Stop driving and stand where the body stands. ⚠️ NOT dude_stand: that re-centres him on his tile,
@@ -8762,108 +9576,13 @@ static void rt_fm_drive(float angle, bool run, float dt)
     float mx = dx * pxPerSec * dt;
     float my = dy * pxPerSec * dt;
 
-    // One cell per frame, whatever dt says. A frame spike (a load, a menu, a breakpoint) must not
-    // teleport the body through a wall the crossing test below never gets to see.
-    float step = sqrtf(mx * mx + my * my);
-    if (step > RT_FM_MAX_STEP_PX) {
-        mx *= RT_FM_MAX_STEP_PX / step;
-        my *= RT_FM_MAX_STEP_PX / step;
-    }
-
-    float nx = rt_fm_x + mx;
-    float ny = rt_fm_y + my;
-
     Rect dirty;
     bool haveDirty = false;
     Rect r;
 
-    // ⚠️⚠️ SPATIAL SCRIPTS. Set when this frame moves him to a new tile, and fired at the very END of
-    // this function -- see the note there. THE BUG IT FIXES IS NOT SMALL: spatial scripts are
-    // triggered from exactly ONE place in the engine, anim_bk, immediately after object_move changes
-    // a tile. Free movement never goes through object_move -- it re-anchors obj->tile itself -- so
-    // from the moment it was switched on, NOT ONE SPATIAL SCRIPT IN THE GAME HAD FIRED. Triggers,
-    // ambushes, cutscene hexes, and the Glow elevator, which is a spatial script and not a door at
-    // all: the script (ELEV6.INT, disassembled) is "if script_action == 2 (SPATIAL) and source is
-    // the dude, metarule(ELEVATOR)". Pressing A on the elevator door only ever animated the door,
-    // which is exactly what he saw, over and over: "zase zavře dveře".
-    int spatialTile = -1;
-
-    rt_fm_cell(nx, ny, &ci, &cj);
-
-    // ⚠️ FLOOR, NOT ROUND. The cell is [-0.5, +0.5): a crossing leaves a residual of exactly -0.5 on
-    // that axis, and rounding (which goes away from zero) would read that as "you are a cell to the
-    // WEST now" and send the body straight back -- a ping-pong across every boundary it touches.
-    int di = (int)floorf(ci + 0.5f);
-    int dj = (int)floorf(cj + 0.5f);
-
-    if (di != 0 || dj != 0) {
-        // The exact neighbour first -- a diagonal is ONE step, and walking it as E-then-NW would
-        // test the corner tile and refuse a gap that is actually open. Then each axis ALONE, and
-        // that fallback is the whole of wall sliding: push south-west into a wall that only blocks
-        // the south-east axis and the west half of the push still goes through, so you slide along
-        // the wall instead of sticking to it.
-        int tries[3][2] = { { di, dj }, { di, 0 }, { 0, dj } };
-        bool crossed = false;
-
-        for (int t = 0; t < 3 && !crossed; t++) {
-            int ai = tries[t][0];
-            int aj = tries[t][1];
-            if (ai == 0 && aj == 0) {
-                continue;
-            }
-
-            int rot = rt_fm_rot(ai, aj);
-            if (rot < 0) {
-                continue;
-            }
-
-            int dest = tile_num_in_direction(obj_dude->tile, rot, 1);
-            if (!hexGridTileIsValid(dest) || obj_blocking_at(obj_dude, dest, map_elevation) != NULL) {
-                continue;
-            }
-
-            obj_move_to_tile(obj_dude, dest, map_elevation, &r);
-            dirty = r;
-            haveDirty = true;
-
-            nx -= (float)off_tile[0][rot];
-            ny -= (float)off_tile[1][rot];
-            crossed = true;
-            spatialTile = dest;
-        }
-
-        // Nothing at all got through: the body is jammed into a corner. Rate-limited, because a
-        // held stick would otherwise log it sixty times a second -- and it is the signature to
-        // grep for if he reports being stuck on something he should have slid past.
-        if (!crossed) {
-            static float rt_fm_blocked_traced = -1.0f;
-            if (rt_clock - rt_fm_blocked_traced >= 0.5f) {
-                rt_fm_blocked_traced = rt_clock;
-                int rot = rt_fm_rot(di, dj);
-                Object* blocker = rot >= 0
-                    ? obj_blocking_at(obj_dude, tile_num_in_direction(obj_dude->tile, rot, 1), map_elevation)
-                    : NULL;
-                trace_event(TRACE_INPUT, "fm-stuck", "di=%d dj=%d rot=%d tile=%d blockerPid=%d ang=%.0f t=%.2f",
-                    di, dj, rot, obj_dude->tile, blocker != NULL ? blocker->pid : -1, angle, rt_clock);
-            }
-        }
-    }
-
-    // Always: the body may never end a frame outside its own cell, whether it crossed, slid or was
-    // stopped dead. Pressed against a wall it sits at the boundary -- half a tile out, which is the
-    // sprite standing against the wall rather than inside it.
-    rt_fm_cell(nx, ny, &ci, &cj);
-    if (ci > 0.4999f) {
-        ci = 0.4999f;
-    } else if (ci < -0.5f) {
-        ci = -0.5f;
-    }
-    if (cj > 0.4999f) {
-        cj = 0.4999f;
-    } else if (cj < -0.5f) {
-        cj = -0.5f;
-    }
-    rt_fm_pixels(ci, cj, &nx, &ny);
+    float nx;
+    float ny;
+    int spatialTile = rt_fm_cross(&mx, &my, &nx, &ny, angle, &dirty, &haveDirty);
 
     rt_fm_x = nx;
     rt_fm_y = ny;
@@ -9443,6 +10162,761 @@ static bool rt_tb_hostile(Object* critter)
 static bool rt_lock_cand_hostile(int i)
 {
     return rt_realtime ? rt_actors[i].hostile : rt_tb_hostile(rt_tb_cands[i]);
+}
+
+// ===================== THE DODGE: asked, started, slid, ended =====================
+//
+// The design is in the state block under rt_clock. Asked from the pad's hook (B + left stick,
+// gamepad_ui) or the keyboard's D, acted on here on the frame's tick (rt_dodge_tick, ahead of the
+// stick poll) -- registering an animation is never done from the input hook.
+
+static bool rt_keyboard_walk(float* outX, float* outY);
+static void rt_tracers_fly_on(int serial);
+
+// His own attack as the dodge reads it: before the action frame the swing commits him; after it only
+// the follow-through is left, which a dodge cuts as a move does (shoot and move).
+enum {
+    RT_DUDE_ATTACK_NONE,
+    RT_DUDE_ATTACK_WINDUP,
+    RT_DUDE_ATTACK_FOLLOW,
+};
+
+static int rt_dude_attack_phase()
+{
+    for (int i = 0; i < rt_inflight_count; i++) {
+        RtInFlight* f = &rt_inflight[i];
+        if (f->attacker != obj_dude) {
+            continue;
+        }
+        // A shot or a throw is out at its release (a burst only once its pose ends: its rounds leave all
+        // through it); a blow at the swing's action frame. The raise before a shot (ANIM_POINT) is wind-up.
+        int type = rt_attack_type(&f->ctd);
+        bool shot = type == ATTACK_TYPE_RANGED || type == ATTACK_TYPE_THROW;
+        bool past = shot ? f->released : f->actionSeen;
+        return past ? RT_DUDE_ATTACK_FOLLOW : RT_DUDE_ATTACK_WINDUP;
+    }
+
+    // Committed already: what still plays on the body is the end of his swing or his shot.
+    int anim = FID_ANIM_TYPE(obj_dude->fid);
+    if (anim_busy_blocking(obj_dude) != 0
+        && (rt_is_attack_anim(anim) || anim == ANIM_UNPOINT || rt_in_shot_tail(obj_dude))) {
+        return RT_DUDE_ATTACK_FOLLOW;
+    }
+    return RT_DUDE_ATTACK_NONE;
+}
+
+// What holds his body, and whether the dodge may take it: NULL when it may (*cut names what it will cut,
+// "-" for nothing), otherwise why not.
+static const char* rt_dodge_body_refusal(const char** cut)
+{
+    *cut = "-";
+    if (critter_is_dead(obj_dude) || critter_is_prone(obj_dude) || rt_dude_incapacitated()
+        || (obj_dude->data.critter.combat.results & (DAM_KNOCKED_OUT | DAM_KNOCKED_DOWN)) != 0) {
+        return "down";
+    }
+    int kind = rt_reaction_kind(obj_dude);
+    if (kind == RT_REACT_FLINCH) {
+        return "stagger"; // a hit's stagger is a stop by design (MODS "Hits stagger")
+    }
+    if (kind != RT_REACT_NONE) {
+        return "down";
+    }
+    int phase = rt_dude_attack_phase();
+    if (phase == RT_DUDE_ATTACK_WINDUP) {
+        return "windup";
+    }
+    if (anim_busy_blocking(obj_dude) == 0) {
+        return NULL;
+    }
+
+    int anim = FID_ANIM_TYPE(obj_dude->fid);
+    if (phase == RT_DUDE_ATTACK_FOLLOW) {
+        *cut = "follow";
+    } else if (combat_rt_is_reloading(obj_dude)) {
+        *cut = "reload"; // it loads at its END: a cut reload loads nothing, and gives its AP back
+    } else if (combat_rt_is_injecting(obj_dude)) {
+        *cut = "jab"; // the same: the drug works at the jab's frame, the AP come back
+    } else if (anim == ANIM_WALK || anim == ANIM_RUNNING) {
+        *cut = "walk"; // the step mover's walk, or the walk-then-act of an A press
+    } else if (anim == ANIM_DODGE_ANIM) {
+        *cut = "dodge"; // a miss's dodge, or the last frames of his own
+    } else if (anim == ANIM_STAND) {
+        *cut = "idle"; // a fidget, the out-of-breath wipe, a script's lone stand
+    } else if (anim == ANIM_HIT_FROM_FRONT || anim == ANIM_HIT_FROM_BACK) {
+        return "stagger";
+    } else {
+        return "busy"; // a weapon swap, a pickup, a use: work a dodge does not throw away
+    }
+    return NULL;
+}
+
+// Lets go of what moves him and cuts what holds him (rt_dodge_body_refusal said it may), keeping the spot
+// he stands on: every cut sequence ends in dude_stand, which puts a body off free movement's rest back on
+// its tile centre.
+static void rt_dodge_take_body(const char* cut)
+{
+    rt_fm_release();
+    rt_stick_stop();
+    // An offset held for the end of his last swing (rt_swing_keep_tick) is the dodge's to move now: put back
+    // under the slide it would read as a jump.
+    rt_swing_keep_drop(obj_dude);
+
+    if (strcmp(cut, "follow") == 0 && rt_shot_tail_cut(obj_dude, "dodge")) {
+        return;
+    }
+
+    int keepX = obj_dude->x;
+    int keepY = obj_dude->y;
+    // anim_cut_pending: a miss's dodge and every attack are PRIORITIZED sequences; it still never ends an
+    // older one that is only dropping somebody's corpse.
+    for (int guard = 0; guard < 4 && anim_busy_blocking(obj_dude) != 0 && anim_cut_pending(obj_dude) == 0; guard++) {
+    }
+    anim_end_lone_stand(obj_dude);
+    if ((keepX != 0 || keepY != 0) && obj_dude->x == 0 && obj_dude->y == 0) {
+        Rect r;
+        obj_offset(obj_dude, keepX, keepY, &r);
+        tile_refresh_rect(&r, obj_dude->elevation);
+    }
+}
+
+// The pose, as a sequence of his own: the engine sees him busy exactly as during a miss's dodge, so his
+// attack, the reload, the prompt's actions and the movers all wait for it. PRIORITIZED, so a plain
+// register_clear from some vanilla path cannot end it halfway (a knockdown and a stagger still can:
+// anim_force_clear). Its frames are the slide's to step (rt_dodge_step_pose) -- its own pace is one frame
+// per two slide lengths (anim_set_dodge_timing), a bound -- and the slide ends it (rt_dodge_end_pose).
+static bool rt_dodge_register()
+{
+    bool ok = false;
+    anim_set_dodge_timing(obj_dude, RT_DODGE_SECONDS);
+    if (rt_register_begin(ANIMATION_REQUEST_RESERVED, "dodge")) {
+        register_priority(1);
+        const char* sfx = gsnd_build_character_sfx_name(obj_dude, ANIM_DODGE_ANIM, CHARACTER_SOUND_EFFECT_UNUSED);
+        register_object_play_sfx(obj_dude, sfx, 0);
+        register_object_animate(obj_dude, ANIM_DODGE_ANIM, 0);
+        ok = register_end() == 0;
+    }
+    anim_set_dodge_timing(NULL, 0.0f);
+    return ok;
+}
+
+// What his own attacks in the air still owe the pool. The dude's attack AP is charged at its COMMIT (playerApCost),
+// and he is free again before that: a shot at its release, a blow at its action frame -- and a throw or a rocket is
+// committed only where it lands, a second or two later. A dodge in that gap that counted the pool alone was bought
+// on credit: the landing then charged on top and drove it below zero (F2's review 2026-11-30: a grenade 12 hexes
+// out, two dodges with 1 AP really free, the pool at -2 behind a bar that showed 0).
+static int rt_dude_ap_owed()
+{
+    int owed = 0;
+    for (int i = 0; i < rt_inflight_count; i++) {
+        if (rt_inflight[i].attacker == obj_dude && rt_inflight[i].playerApCost > 0) {
+            owed += rt_inflight[i].playerApCost;
+        }
+    }
+    return owed;
+}
+
+static void rt_dodge_refuse(const char* why, bool buzz, bool fromKey)
+{
+    if (buzz) {
+        gsound_play_sfx_file("iisxxxx1");
+    }
+    trace_event(TRACE_ACTION, "dodge-refused", "why=%s ap=%d owed=%d anim=%d moveBlk=%d tile=%d src=%s t=%.2f", why,
+        combat_rt_player_ap(), rt_dude_ap_owed(), obj_dude != NULL ? FID_ANIM_TYPE(obj_dude->fid) : -1,
+        rt_move_blocked ? 1 : 0, obj_dude != NULL ? obj_dude->tile : -1, fromKey ? "key" : "pad", rt_clock);
+    // The pad's B was claimed for this dodge on its press: no dodge, so its hold is the drug wheel's again -- not for a
+    // press inside a running slide, which is still the dodge's (one chained too early).
+    if (!fromKey && strcmp(why, "dodging") != 0) {
+        gamepad_ui_dodge_refused();
+    }
+}
+
+// The slide's own position (pixels from the tile it is on) is rt_fm_x/y, the free mover's master; the
+// art's per-frame offsets (a lean, a duck) are kept apart in rt_dodge_art_x/y so they show without ever
+// steering the slide, and are dropped when the pose ends (dude_stand stands him on rt_fm_x/y).
+static int rt_dodge_wrote_x = 0;
+static int rt_dodge_wrote_y = 0;
+static int rt_dodge_art_x = 0;
+static int rt_dodge_art_y = 0;
+
+static void rt_dodge_start(float sx, float sy, bool fromKey)
+{
+    if (obj_dude == NULL) {
+        return;
+    }
+
+    // A TURN-BASED FIGHT HAS NO DODGE (the original has none), and the press was never one: no buzz. The pad and the
+    // keyboard do not ask there (gpui_b_dodge_stick, gamepad_ui_handle_key); this holds for whatever else would.
+    if (combat_rt_tb_fight()) {
+        rt_dodge_refuse("tb", false, fromKey);
+        return;
+    }
+
+    // The keyboard's D dodges along the arrows held with it (they are the keyboard's stick).
+    if (fromKey && !rt_keyboard_walk(&sx, &sy)) {
+        rt_dodge_refuse("no-direction", true, fromKey);
+        return;
+    }
+    // ⚠️ THROUGH HIS EYES (the 3D view, F9) THE STICK AND THE ARROWS WALK ALONG THE VIEW, not the screen
+    // (combat_rt_poll_gamepad hands them to fp_view_steer): up a step ahead of him, right a step to his right. The
+    // dodge goes where the same push walks him -- read raw it went the flat screen's way, sideways to the walk or
+    // against it once the view was turned (review of the F1 port 2026-12-04). Elsewhere this changes nothing.
+    fp_view_walk_dir(&sx, &sy);
+
+    const char* cut = "-";
+    const char* why = NULL;
+    if (!rt_dodge_enabled) {
+        why = "off";
+    } else if (!rt_enabled) {
+        why = "no-rt";
+    } else if (rt_dodge_active) {
+        why = "dodging"; // one at a time: the next only once the slide is over
+    } else if (combat_rt_script_ui_locked()) {
+        why = "scene";
+    } else {
+        why = rt_dodge_body_refusal(&cut);
+    }
+    // Out of a fight it is free, as every step there is: the pool is not asked (it may still be filling up after a
+    // fight, and combat_rt_spend_ap would not take the points anyway).
+    if (why == NULL && rt_engaged && combat_rt_player_ap() - rt_dude_ap_owed() < RT_DODGE_AP) {
+        why = "ap"; // never on credit -- nor with the AP his own attack in the air still owes (rt_dude_ap_owed)
+    }
+    if (why == NULL && rt_move_blocked) {
+        why = "winded"; // walked the pool dry: 0 AP stops him, a dodge included, until it is back to resume_ap
+    }
+    if (why == NULL) {
+        int fid = art_id(OBJ_TYPE_CRITTER, obj_dude->fid & 0xFFF, ANIM_DODGE_ANIM, (obj_dude->fid & 0xF000) >> 12,
+            obj_dude->rotation + 1);
+        if (!art_exists(fid)) {
+            why = "art";
+        }
+    }
+
+    // The direction: the stick's screen angle, measured into the hex lattice exactly as free movement
+    // measures it (rt_fm_drive), so a dodge covers the same RT_DODGE_HEXES whichever way it goes.
+    float angle = atan2f(-sy, sx) * 57.2957795f + RT_GAMEPAD_ANGLE_OFFSET;
+    angle = fmodf(angle, 360.0f);
+    if (angle < 0.0f) {
+        angle += 360.0f;
+    }
+    float rad = angle * 0.0174532925f;
+    float dx = cosf(rad);
+    float dy = -sinf(rad); // screen y grows downward
+    float ci;
+    float cj;
+    rt_fm_cell(dx, dy, &ci, &cj);
+    float worldLen = sqrtf(ci * ci + cj * cj + ci * cj);
+    if (why == NULL && worldLen < 0.00001f) {
+        why = "no-direction";
+    }
+
+    if (why != NULL) {
+        // Switched off (or not realtime) the press was never a dodge: no buzz for that.
+        rt_dodge_refuse(why, strcmp(why, "off") != 0 && strcmp(why, "no-rt") != 0, fromKey);
+        return;
+    }
+
+    int fromAnim = FID_ANIM_TYPE(obj_dude->fid);
+    int apBefore = combat_rt_player_ap();
+    rt_dodge_take_body(cut);
+    if (anim_busy_blocking(obj_dude) != 0) {
+        rt_dodge_refuse("held", true, fromKey); // something the cut could not end (traced with what it was)
+        return;
+    }
+
+    // Facing: the LT lock while one is held -- he steps aside from what he is aiming at, still aiming at
+    // it -- otherwise unchanged: a sidestep, not a run (the facing from before the stick's push, see
+    // RT_DODGE_FACE_GRACE).
+    const char* face = "kept";
+    int faceRot = -1;
+    Object* lock = rt_lock_target;
+    if (lock != NULL && rt_lock_cand_has(lock) && !critter_is_dead(lock) && lock->elevation == obj_dude->elevation
+        && lock->tile != obj_dude->tile) {
+        faceRot = tile_dir(obj_dude->tile, lock->tile);
+        face = "lock";
+    } else if (rt_stick_moved_since >= 0.0f && rt_stick_moved_since <= rt_clock
+        && rt_clock - rt_stick_moved_since <= RT_DODGE_FACE_GRACE && rt_stick_rest_rot >= 0 && rt_stick_rest_rot < 6) {
+        faceRot = rt_stick_rest_rot;
+        face = faceRot != obj_dude->rotation ? "rest" : "kept";
+    }
+    if (faceRot >= 0 && faceRot != obj_dude->rotation) {
+        Rect r;
+        obj_set_rotation(obj_dude, faceRot, &r);
+        tile_refresh_rect(&r, obj_dude->elevation);
+    }
+
+    if (!rt_dodge_register()) {
+        rt_dodge_refuse("register", true, fromKey);
+        return;
+    }
+
+    combat_rt_spend_ap(RT_DODGE_AP);
+    rt_dodge_paid = apBefore - combat_rt_player_ap();
+
+    rt_dodge_active = true;
+    rt_dodge_t0 = rt_clock;
+    rt_dodge_broken = false;
+    rt_dodge_dx = dx;
+    rt_dodge_dy = dy;
+    rt_dodge_hex_px = 1.0f / worldLen;
+    rt_dodge_done = 0.0f;
+    rt_dodge_stopped = false;
+    rt_dodge_overrun = 0;
+    rt_dodge_from_tile = obj_dude->tile;
+    rt_dodge_serial++;
+
+    // The slide starts from where the body stands, and free movement's state is the slide's from here on.
+    rt_fm_x = (float)obj_dude->x;
+    rt_fm_y = (float)obj_dude->y;
+    rt_fm_rest_tile = obj_dude->tile;
+    rt_dodge_wrote_x = obj_dude->x;
+    rt_dodge_wrote_y = obj_dude->y;
+    rt_dodge_art_x = 0;
+    rt_dodge_art_y = 0;
+    rt_stick_active = false;
+    rt_move_input_age = 0.0f; // movement input, as far as the rest of the model asks
+    rt_move_stuck_since = -1.0f;
+
+    trace_event(TRACE_ACTION, "dodge", "n=%d ang=%.0f tile=%d rot=%d face=%s cut=%s from=%d ap=%d->%d cost=%d free=%d src=%s t=%.2f",
+        rt_dodge_serial, angle, obj_dude->tile, obj_dude->rotation, face, cut, fromAnim, apBefore,
+        combat_rt_player_ap(), apBefore - combat_rt_player_ap(), rt_free_move ? 1 : 0, fromKey ? "key" : "pad", rt_clock);
+}
+
+// The pose's frames, evenly over the slide (u = 0..1 of it). ⚠️ NOT the sad's job: object_animate steps a
+// sad at most one frame per game frame and restarts its wait from that frame, so even a fitted pace came
+// out half again too slow at 60 fps -- frame 4 of 7 when the slide was over. Stepped the way the sad steps
+// a frame (the next frame, then its offset), so the art's own lean shows; those offsets are the art's
+// (rt_dodge_art_x/y), never the slide's.
+static void rt_dodge_step_pose(float u)
+{
+    if (FID_ANIM_TYPE(obj_dude->fid) != ANIM_DODGE_ANIM) {
+        return; // not on yet: its first frame shows on the sad's first tick
+    }
+
+    CacheEntry* handle;
+    Art* art = art_ptr_lock(obj_dude->fid, &handle);
+    if (art == NULL) {
+        return;
+    }
+    int frames = art_frame_max_frame(art);
+    int want = (int)(u * frames);
+    if (want > frames - 1) {
+        want = frames - 1;
+    }
+
+    Rect dirty;
+    bool haveDirty = false;
+    for (int guard = 0; guard < frames && obj_dude->frame < want; guard++) {
+        Rect r;
+        obj_inc_frame(obj_dude, &r);
+        if (haveDirty) {
+            rect_min_bound(&dirty, &r, &dirty);
+        } else {
+            dirty = r;
+            haveDirty = true;
+        }
+        int fx = 0;
+        int fy = 0;
+        art_frame_hot(art, obj_dude->frame, obj_dude->rotation, &fx, &fy);
+        obj_offset(obj_dude, fx, fy, &r);
+        rect_min_bound(&dirty, &r, &dirty);
+    }
+    art_ptr_unlock(handle);
+
+    if (haveDirty) {
+        tile_refresh_rect(&dirty, obj_dude->elevation);
+    }
+}
+
+// The slide is over: so is the pose, at once (dude_stand). Not when something else took the body.
+//   - Free movement: he stands exactly where the slide left him -- dude_stand stands a free-moving body on
+//     rt_fm_x/y (combat_rt_dude_rest_offset), and the pose's own lean glides out under Smooth movement.
+//   - The step mover: dude_stand puts him back on his tile's centre, where its next walk starts from,
+//     gliding there under Smooth movement. ⚠️ Not put back off-centre afterwards (as rt_cut_walk_in_place
+//     does for a cut walk): dude_stand has already started a glide from the drawn spot to the centre, and
+//     moving the body under it would draw him a whole offset away for a frame.
+static void rt_dodge_end_pose()
+{
+    for (int guard = 0; guard < 4 && FID_ANIM_TYPE(obj_dude->fid) == ANIM_DODGE_ANIM && anim_busy_blocking(obj_dude) != 0
+         && anim_cut_pending(obj_dude) == 0;
+         guard++) {
+    }
+    if (rt_free_move) {
+        int keepX = (int)lroundf(rt_fm_x);
+        int keepY = (int)lroundf(rt_fm_y);
+        if (obj_dude->x != keepX || obj_dude->y != keepY) {
+            Rect r;
+            obj_offset(obj_dude, keepX - obj_dude->x, keepY - obj_dude->y, &r);
+            tile_refresh_rect(&r, obj_dude->elevation);
+        }
+    } else {
+        rt_fm_x = (float)obj_dude->x;
+        rt_fm_y = (float)obj_dude->y;
+    }
+    rt_dodge_art_x = 0;
+    rt_dodge_art_y = 0;
+}
+
+static void rt_dodge_finish(const char* why)
+{
+    int poseAnim = FID_ANIM_TYPE(obj_dude->fid);
+    int poseFrame = obj_dude->frame;
+    rt_dodge_active = false;
+    if (strcmp(why, "taken") == 0) {
+        rt_dodge_broken = true; // whatever took him -- a blast's knockdown, its stagger -- ends the i-frames too
+    } else {
+        rt_dodge_end_pose();
+    }
+    // Where he stands now is where the next walk starts.
+    rt_fm_rest_tile = obj_dude->tile;
+    // pose= the art and frame he was in as the slide ended (the dodge's is 13, on its last frame); x,y where he stands.
+    trace_event(TRACE_ACTION, "dodge-end", "n=%d why=%s moved=%.2f dist=%d tile=%d->%d x=%d y=%d pose=%d/%d now=%d busy=%d t=%.2f",
+        rt_dodge_serial, why, rt_dodge_done, tile_dist(rt_dodge_from_tile, obj_dude->tile), rt_dodge_from_tile,
+        obj_dude->tile, obj_dude->x, obj_dude->y, poseAnim, poseFrame, FID_ANIM_TYPE(obj_dude->fid),
+        anim_busy_blocking(obj_dude), rt_clock);
+}
+
+// Every frame, ahead of the stick: acts on a request, then moves the slide on.
+static void rt_dodge_tick()
+{
+    if (obj_dude == NULL) {
+        rt_dodge_req = false;
+        rt_dodge_active = false;
+        return;
+    }
+
+    if (rt_dodge_req) {
+        rt_dodge_req = false;
+        if (elapsed_time(rt_dodge_req_at) > RT_DODGE_REQUEST_STALE_MS) {
+            rt_dodge_refuse("stale", false, rt_dodge_req_key);
+        } else {
+            rt_dodge_start(rt_dodge_req_x, rt_dodge_req_y, rt_dodge_req_key);
+        }
+    }
+
+    if (!rt_dodge_active) {
+        return;
+    }
+
+    float elapsed = rt_clock - rt_dodge_t0;
+    int anim = FID_ANIM_TYPE(obj_dude->fid);
+
+    // Something took the body from the dodge: a knockdown or a stagger its i-frames did not stop (a script's, one
+    // landing after them on a slide a long frame stretched), death, a script. Until the pose's first frame shows,
+    // the old one is still on him.
+    if (critter_is_dead(obj_dude) || critter_is_prone(obj_dude) || rt_reaction_kind(obj_dude) != RT_REACT_NONE
+        || (anim != ANIM_DODGE_ANIM && (elapsed >= RT_DODGE_START_GRACE || anim_busy_blocking(obj_dude) == 0))) {
+        rt_dodge_finish("taken");
+        return;
+    }
+
+    // Eased out: the step bursts off and settles, which reads as a dodge and not as a short run.
+    float u = elapsed / RT_DODGE_SECONDS;
+    if (u > 1.0f) {
+        u = 1.0f;
+    } else if (u < 0.0f) {
+        u = 0.0f;
+    }
+    float want = RT_DODGE_HEXES * (1.0f - (1.0f - u) * (1.0f - u));
+    float hexes = want - rt_dodge_done;
+    int spatialTile = -1;
+    const char* end = NULL;
+
+    // The pose's frames for this moment of the slide; then what the pose did to the body since the last slide
+    // step -- its first frame's placement, each frame's lean -- is counted as the art's own, never the slide's.
+    rt_dodge_step_pose(u);
+    rt_dodge_art_x += obj_dude->x - rt_dodge_wrote_x;
+    rt_dodge_art_y += obj_dude->y - rt_dodge_wrote_y;
+    rt_dodge_wrote_x = obj_dude->x;
+    rt_dodge_wrote_y = obj_dude->y;
+
+    if (hexes > 0.0001f && !rt_dodge_stopped) {
+        float mx = rt_dodge_dx * hexes * rt_dodge_hex_px;
+        float my = rt_dodge_dy * hexes * rt_dodge_hex_px;
+        float fromX = rt_fm_x;
+        float fromY = rt_fm_y;
+        float nx;
+        float ny;
+        Rect dirty;
+        bool haveDirty = false;
+        float angle = atan2f(-rt_dodge_dy, rt_dodge_dx) * 57.2957795f;
+
+        // The free mover's own core: one cell a frame at most, the wall slide, blockers stop it. (It flags
+        // itself as the mover, so nothing reads this as somebody else touching a driven body.)
+        rt_fm_in_drive = true;
+        spatialTile = rt_fm_cross(&mx, &my, &nx, &ny, angle, &dirty, &haveDirty);
+        rt_fm_in_drive = false;
+
+        // The push the core took (capped at a cell a frame); what it could not take is asked again next frame.
+        float pushLen = sqrtf(mx * mx + my * my);
+        float movedLen = sqrtf((nx - fromX) * (nx - fromX) + (ny - fromY) * (ny - fromY));
+        rt_dodge_done += pushLen / rt_dodge_hex_px;
+        if (spatialTile < 0 && movedLen < 0.05f * pushLen) {
+            rt_dodge_stopped = true; // pressed against something: the slide stops there, at the cell's edge
+            trace_event(TRACE_ACTION, "dodge-stopped", "n=%d moved=%.2f tile=%d x=%d y=%d t=%.2f", rt_dodge_serial,
+                rt_dodge_done, obj_dude->tile, (int)lroundf(nx), (int)lroundf(ny), rt_clock);
+        }
+
+        rt_fm_x = nx;
+        rt_fm_y = ny;
+        rt_fm_rest_tile = obj_dude->tile;
+
+        int px = (int)lroundf(nx) + rt_dodge_art_x;
+        int py = (int)lroundf(ny) + rt_dodge_art_y;
+        if (px != obj_dude->x || py != obj_dude->y) {
+            Rect r;
+            obj_offset(obj_dude, px - obj_dude->x, py - obj_dude->y, &r);
+            if (haveDirty) {
+                rect_min_bound(&dirty, &r, &dirty);
+            } else {
+                dirty = r;
+                haveDirty = true;
+            }
+        }
+        rt_dodge_wrote_x = obj_dude->x;
+        rt_dodge_wrote_y = obj_dude->y;
+
+        if (haveDirty) {
+            tile_refresh_rect(&dirty, obj_dude->elevation);
+        }
+    }
+
+    // ⚠️ THE SLIDE ENDS ON ITS DISTANCE, NOT ON ITS CLOCK ALONE (F2's review 2026-11-30). It is timed on rt_clock but
+    // moved at most a cell a frame (rt_fm_cross), and the first frame after a long one -- the pause menu, the
+    // inventory, a hitch -- gets the whole quarter second at once (main.cc caps the frame there): u leapt to 1, one
+    // capped push, and the dodge was over short of its hexes (moved=1.29 after a pause; low frame rates lose the tail
+    // the same way). So past its time it slides on at that cap until the distance is covered -- unless it ran into
+    // something.
+    if (end == NULL && elapsed >= RT_DODGE_SECONDS) {
+        if (rt_dodge_stopped) {
+            end = "blocked";
+        } else if (rt_dodge_done >= RT_DODGE_HEXES - 0.01f || ++rt_dodge_overrun > RT_DODGE_OVERRUN_FRAMES) {
+            end = "done";
+        }
+    }
+    if (end != NULL) {
+        rt_dodge_finish(end);
+    }
+
+    // LAST, as in rt_fm_drive: a spatial script can do anything (a fight, a map change) and runs to its end
+    // inside this call.
+    if (spatialTile >= 0) {
+        trace_event(TRACE_FLOW, "fm-spatial", "tile=%d dodge=1 t=%.2f", spatialTile, rt_clock);
+        scr_chk_spatials_in(obj_dude, spatialTile, map_elevation);
+    }
+}
+
+// The pad's B + left stick (gamepad_ui) or the keyboard's D. x/y: the stick, screen space; ignored from
+// the keyboard, whose arrows are read when the request is acted on.
+void combat_rt_request_dodge(float x, float y, bool fromKeyboard)
+{
+    rt_dodge_req = true;
+    rt_dodge_req_x = x;
+    rt_dodge_req_y = y;
+    rt_dodge_req_key = fromKeyboard;
+    rt_dodge_req_at = get_time();
+    trace_event(TRACE_INPUT, "dodge-press", "x=%.2f y=%.2f src=%s t=%.2f", x, y, fromKeyboard ? "key" : "pad", rt_clock);
+}
+
+bool combat_rt_dude_dodging(Object* critter)
+{
+    return critter != NULL && critter == obj_dude && rt_dodge_owns_body();
+}
+
+void combat_rt_set_dodge(bool enabled)
+{
+    rt_dodge_enabled = enabled;
+}
+
+bool combat_rt_get_dodge()
+{
+    return rt_dodge_enabled;
+}
+
+// THE DODGE ENDS HERE, WHOLE: its pose, its slide, a request not acted on yet, its i-frames -- cut by something that is
+// not its own end, for which the world it slid through is gone (the two callers below say what). Cut as the slide's own
+// end cuts it, whatever frame it is on -- or before its first one shows (the old picture is still on him then) -- but not
+// what took the body from it since (a blast's knockdown): that one is not ours to end. Free movement's spot is forgotten
+// first, so the cut's dude_stand stands him on his tile's centre. Nothing to do, and nothing done, when no dodge is on.
+static void rt_dodge_cut(const char* why)
+{
+    if (obj_dude == NULL || (!rt_dodge_active && !rt_dodge_req && rt_dodge_t0 < -999.0f)) {
+        return;
+    }
+    if (rt_dodge_active) {
+        rt_fm_rest_tile = -1;
+        for (int guard = 0; guard < 4
+             && (FID_ANIM_TYPE(obj_dude->fid) == ANIM_DODGE_ANIM || rt_clock - rt_dodge_t0 < RT_DODGE_START_GRACE)
+             && anim_busy_blocking(obj_dude) != 0 && anim_cut_pending(obj_dude) == 0;
+             guard++) {
+        }
+        // Where he stands now is where the next walk starts.
+        rt_fm_x = (float)obj_dude->x;
+        rt_fm_y = (float)obj_dude->y;
+        rt_fm_rest_tile = obj_dude->tile;
+        trace_event(TRACE_ACTION, "dodge-end", "n=%d why=%s moved=%.2f tile=%d elev=%d x=%d y=%d now=%d busy=%d t=%.2f",
+            rt_dodge_serial, why, rt_dodge_done, obj_dude->tile, obj_dude->elevation, obj_dude->x, obj_dude->y,
+            FID_ANIM_TYPE(obj_dude->fid), anim_busy_blocking(obj_dude), rt_clock);
+    }
+    // Neither the slide nor a request nor its i-frames go on from here.
+    rt_dodge_active = false;
+    rt_dodge_req = false;
+    rt_dodge_stopped = false;
+    rt_dodge_t0 = -1000.0f;
+    rt_dodge_broken = false;
+    rt_dodge_art_x = 0;
+    rt_dodge_art_y = 0;
+}
+
+// ⚠️ PUT DOWN ELSEWHERE ON THE SAME MAP, THE DODGE ENDS -- ITS POSE TOO (review of the F1 port 2026-12-04; the dodge
+// half of Fallout 2's combat_rt_dude_teleported). An exit grid loads the map, and the load ends a slide
+// (rt_abandon_encounter); but an elevator to another floor of the same map (scripts.cc: register_clear and
+// obj_attempt_placement, no load -- Mariposa's elevator down to the next floor of MBSTRG12) and a script's move_to
+// only move him. register_clear cannot end the pose -- a PRIORITIZED sequence of his own (rt_dodge_register) -- and
+// the slide went on from the tile he arrived on: the rest of its two hexes on the new floor, its i-frames and the
+// spatial scripts on its way with it. Called AFTER the move: the cut stands him on the tile he arrived on (the same
+// tile number on another floor would otherwise hand free movement's old spot back).
+void combat_rt_dude_teleported()
+{
+    rt_dodge_cut("teleported");
+}
+
+// A hit on him that a dodge has just taken away: was it the perfect one?
+static void rt_perfect_dodge(Object* attacker)
+{
+    if (!rt_realtime || !rt_engaged || attacker == NULL || attacker == obj_dude || rt_perfect_serial == rt_dodge_serial
+        || rt_clock - rt_dodge_t0 > RT_PERFECT_DODGE_SECONDS || perk_level(PERK_PERFECT_DODGE) < 1) {
+        return;
+    }
+    rt_perfect_serial = rt_dodge_serial;
+    rt_perfect_slow = true;
+    rt_perfect_slow_at = get_time();
+    int apBefore = combat_rt_player_ap();
+    combat_rt_refund_ap(rt_dodge_paid);
+    trace_event(TRACE_COMBAT, "perfect-dodge", "n=%d att=%d since=%.2f ap=%d->%d t=%.2f", rt_dodge_serial, attacker->id,
+        rt_clock - rt_dodge_t0, apBefore, combat_rt_player_ap(), rt_clock);
+}
+
+// THE DODGE AT THE COMMIT: an attack that lands on him as a HIT inside the dodge's i-frames is a miss -- the
+// bullet at its arrival, the blow at its action frame, a thrown weapon or a bolt at its landing, and A BLAST at its
+// going off (after rt_blast_filter, which already let off whoever got out of its radius) -- the treatment
+// rt_projectile_dodge gives a sidestep (the bullets fly on past). The blast still goes off for everyone else in
+// it: only his share is gone. And a blow that was already on its way when he dodged, landing after the i-frames
+// with him out of its reach, misses too: stepping out of a melee reach is the point. True when it turned the hit
+// on him into a miss: the commit then plays no reaction on him -- the dodge already was one.
+static bool rt_dodge_filter(RtInFlight* f, int attackType, bool thrown, bool explosive)
+{
+    Attack* at = &f->ctd;
+    if (obj_dude == NULL || rt_dodge_t0 < -999.0f || rt_clock < rt_dodge_t0) {
+        return false;
+    }
+
+    bool blast = f->blastRadius > 0;
+    bool melee = attackType == ATTACK_TYPE_MELEE || attackType == ATTACK_TYPE_UNARMED;
+    const char* kind = blast ? "blast"
+        : f->bullet          ? "bullet"
+        : thrown             ? "thrown"
+        : explosive          ? "proj"
+        : f->flame           ? "flame"
+        : melee              ? "melee"
+                             : "ranged";
+    bool iframes = rt_dodge_iframes_on();
+    Object* attacker = at->attacker;
+    bool dodged = false;
+
+    // His own grenade's backwash, thrown too close, inside his i-frames: the same.
+    if (blast && iframes && attacker == obj_dude && (at->attackerFlags & DAM_BACKWASH) != 0) {
+        trace_event(TRACE_COMBAT, "dodge-iframe", "att=%d pid=%d kind=blast who=thrower dmg=%d since=%.2f t=%.2f",
+            obj_dude->id, obj_dude->pid, at->attackerDamage, rt_clock - rt_dodge_t0, rt_clock);
+        at->attackerFlags &= ~(DAM_BACKWASH | DAM_KNOCKED_DOWN | DAM_KNOCKED_OUT | DAM_DEAD | DAM_ON_FIRE);
+        at->attackerDamage = 0;
+    }
+
+    if (at->defender == obj_dude && (at->attackerFlags & DAM_HIT) != 0) {
+        const char* how = iframes ? "dodge-iframe" : NULL;
+        int dist = attacker != NULL ? obj_dist(attacker, obj_dude) : -1;
+        int reach = attacker != NULL ? item_w_range(attacker, at->hitMode) : -1;
+        if (how == NULL && melee && !blast && !rt_dodge_broken && attacker != NULL
+            && rt_dodge_t0 + RT_DODGE_SECONDS >= f->started && dist > reach) {
+            how = "dodge-reach";
+        }
+        if (how != NULL) {
+            trace_event(TRACE_COMBAT, how, "att=%d pid=%d kind=%s dmg=%d crit=%d dist=%d reach=%d since=%.2f t=%.2f",
+                attacker != NULL ? attacker->id : -1, attacker != NULL ? attacker->pid : -1, kind, at->defenderDamage,
+                (at->attackerFlags & DAM_CRITICAL) != 0 ? 1 : 0, dist, reach, rt_clock - rt_dodge_t0, rt_clock);
+            at->attackerFlags &= ~(DAM_HIT | DAM_CRITICAL);
+            at->defenderDamage = 0;
+            at->defenderFlags = 0;
+            at->defenderKnockback = 0;
+            rt_tracers_fly_on(f->serial); // the bullets it dodged fly on past where he stood
+            dodged = true;
+            if (iframes) {
+                rt_perfect_dodge(attacker);
+            }
+        }
+    }
+
+    // ...and caught beside another target (a burst's cone): off the list, like the flamer's jet does it.
+    if (iframes) {
+        int kept = 0;
+        for (int i = 0; i < at->extrasLength; i++) {
+            if (at->extras[i] == obj_dude) {
+                trace_event(TRACE_COMBAT, "dodge-iframe", "att=%d pid=%d kind=%s who=extra dmg=%d since=%.2f t=%.2f",
+                    attacker != NULL ? attacker->id : -1, attacker != NULL ? attacker->pid : -1, kind,
+                    at->extrasDamage[i], rt_clock - rt_dodge_t0, rt_clock);
+                rt_perfect_dodge(attacker);
+                continue;
+            }
+            if (kept != i) {
+                at->extras[kept] = at->extras[i];
+                at->extrasHitLocation[kept] = at->extrasHitLocation[i];
+                at->extrasDamage[kept] = at->extrasDamage[i];
+                at->extrasFlags[kept] = at->extrasFlags[i];
+                at->extrasKnockback[kept] = at->extrasKnockback[i];
+            }
+            kept++;
+        }
+        at->extrasLength = kept;
+    }
+
+    return dodged;
+}
+
+// THE DODGE AGAINST A BLAST THAT IS NO ATTACK IN FLIGHT (action_explode: a charge going off, a trap, a script's
+// explosion) -- the commit's rt_dodge_filter never sees those. True when `critter` is the dude inside his
+// i-frames: action_explode then does not make him the blast's target.
+bool combat_rt_dodge_spares(Object* critter)
+{
+    if (!rt_enabled || critter == NULL || critter != obj_dude || !rt_dodge_iframes_on()) {
+        return false;
+    }
+    trace_event(TRACE_COMBAT, "dodge-iframe", "att=-1 pid=-1 kind=explosion who=target tile=%d since=%.2f t=%.2f",
+        obj_dude->tile, rt_clock - rt_dodge_t0, rt_clock);
+    return true;
+}
+
+// ...and off its list of extras, before anything clears their animations (his slide's pose among them).
+void combat_rt_dodge_spare_extras(Attack* attack)
+{
+    if (!rt_enabled || attack == NULL || obj_dude == NULL || !rt_dodge_iframes_on()) {
+        return;
+    }
+    int kept = 0;
+    for (int i = 0; i < attack->extrasLength; i++) {
+        if (attack->extras[i] == obj_dude) {
+            trace_event(TRACE_COMBAT, "dodge-iframe", "att=-1 pid=-1 kind=explosion who=extra tile=%d since=%.2f t=%.2f",
+                obj_dude->tile, rt_clock - rt_dodge_t0, rt_clock);
+            continue;
+        }
+        if (kept != i) {
+            attack->extras[kept] = attack->extras[i];
+            attack->extrasHitLocation[kept] = attack->extrasHitLocation[i];
+            attack->extrasDamage[kept] = attack->extrasDamage[i];
+            attack->extrasFlags[kept] = attack->extrasFlags[i];
+            attack->extrasKnockback[kept] = attack->extrasKnockback[i];
+        }
+        kept++;
+    }
+    attack->extrasLength = kept;
 }
 
 // Nearest hostile combatant within the dude's weapon range, or NULL. Used by the
@@ -10594,6 +12068,20 @@ static void rt_refresh_registry()
             a->ff_check_until = prev->ff_check_until;
             a->ff_hold_until = prev->ff_hold_until;
             a->ff_careful = prev->ff_careful;
+            a->party_dist = prev->party_dist;
+            a->party_dist_logged = prev->party_dist_logged;
+            a->party_wait_since = prev->party_wait_since;
+            a->party_wait_tgt = prev->party_wait_tgt;
+            a->party_drop_tgt = prev->party_drop_tgt;
+            a->party_drop_until = prev->party_drop_until;
+            a->party_look_at = prev->party_look_at;
+            a->party_snipe_at = prev->party_snipe_at;
+            a->party_leash_logged = prev->party_leash_logged;
+            a->party_charge_logged = prev->party_charge_logged;
+            a->party_charge_stuck_until = prev->party_charge_stuck_until;
+            a->focus_check_at = prev->focus_check_at;
+            a->focus_ok = prev->focus_ok;
+            a->focus_checked = prev->focus_checked;
             prevHostile = prev->hostile;
         } else {
             a->state = RT_IDLE;
@@ -10715,6 +12203,20 @@ static void rt_refresh_registry()
             a->ff_check_until = 0.0f;
             a->ff_hold_until = 0.0f;
             a->ff_careful = false;
+            a->party_dist = RT_DIST_NONE;
+            a->party_dist_logged = -2;
+            a->party_wait_since = -1.0f;
+            a->party_wait_tgt = NULL;
+            a->party_drop_tgt = NULL;
+            a->party_drop_until = 0.0f;
+            a->party_look_at = 0.0f;
+            a->party_snipe_at = 0.0f;
+            a->party_leash_logged = -1;
+            a->party_charge_logged = NULL;
+            a->party_charge_stuck_until = 0.0f;
+            a->focus_check_at = 0.0f;
+            a->focus_ok = false;
+            a->focus_checked = NULL;
             a->run_winded = false;
             a->breather = false;
             a->breather_since = -1.0f;
@@ -11337,8 +12839,17 @@ static int rt_min_to_hit_verdict(RtActor* a, Object* npc, Object* target, int hi
 
 // Vanilla's answer to a hopeless shot: ai_run_away, i.e. FLEEING -- rt_flee_step takes it from the
 // next frame (it runs from the dude to max_dist and leaves the fight, as vanilla's does).
+// SQUAD COMMAND: a companion holding the weapon he gave it that is hopeless with it (rt_squad_pin_hopeless).
+static bool rt_squad_pin_hopeless(RtActor* a, Object* npc);
+
 static void rt_run_away_hopeless(RtActor* a, Object* npc)
 {
+    // ...not when it is HIS pick that is hopeless (SQUAD COMMAND, the WEAPON wheel): vanilla's AI never draws a weapon
+    // below min_to_hit (_ai_can_use_weapon), so its flight was never meant for one the player put in its hands. The
+    // AI chooses for the rest of this fight instead (rt_squad_pin_hopeless), and the companion fights on.
+    if (rt_squad_pin_hopeless(a, npc)) {
+        return;
+    }
     npc->data.critter.combat.maneuver |= CRITTER_MANUEVER_FLEEING;
     a->plan_valid = false;
     trace_event(TRACE_FLOW, "hopeless-flee", "id=%d pid=%d tgt=%d t=%.2f",
@@ -11772,6 +13283,10 @@ static void rt_retarget_nearer(RtActor* a, Object* npc)
     if (nearer == NULL || nearer == current) {
         return;
     }
+    // A companion only turns on one its Distance lets it fight (SQUAD ORDERS, rt_party_target_allowed).
+    if (a->friendly && !rt_party_target_allowed(a, npc, nearer)) {
+        return;
+    }
     int dist = obj_dist(npc, nearer);
     if (dist > RT_RETARGET_NEAR || dist + RT_RETARGET_GAIN > currentDist) {
         return;
@@ -12027,6 +13542,11 @@ static bool rt_ff_care(RtActor* a, Object* npc, int* attackModePtr, int* attackL
             int t = tiles[i];
             int dist = tile_dist(t, target->tile);
             if (dist < 2 || dist > range || obj_blocking_at(npc, t, npc->elevation) != NULL) {
+                continue;
+            }
+            // A companion on HOLD does not step at all, one on FOLLOW not out of its leash (rt_party_tile_ok): it
+            // holds its fire instead, or fires as a dim one would.
+            if (!rt_party_tile_ok(a, t)) {
                 continue;
             }
             if (combat_is_shot_blocked(npc, t, target->tile, target, NULL) || rt_ally_in_line(npc, t, target) != NULL) {
@@ -12589,6 +14109,14 @@ static int rt_cover_tile(Object* npc, Object* target, int radius)
 
 static bool rt_walk_to(Object* npc, int dest, const char* why, bool run)
 {
+    // SQUAD ORDERS: never where a companion's Distance does not let it go (rt_party_tile_ok) -- the net under every
+    // tactic that walks through here, should one still be asked for a held or following companion.
+    RtActor* party = rt_actor_of(npc);
+    if (party != NULL && !rt_party_tile_ok(party, dest)) {
+        trace_event(TRACE_FLOW, "party-walk-refused", "id=%d pid=%d to=%d why=%s dist=%s t=%.2f", npc->id, npc->pid,
+            dest, why, rt_dist_name(party->party_dist), rt_clock);
+        return false;
+    }
     anim_end_lone_stand(npc);
     npc->data.critter.combat.ap = stat_level(npc, STAT_MAXIMUM_ACTION_POINTS); // the engine's per-tile AP
     if (!rt_register_begin(ANIMATION_REQUEST_RESERVED, why)) {
@@ -13238,10 +14766,29 @@ static int rt_longest_gun_reach(Object* npc)
     return best;
 }
 
+// The longest reach of one weapon, off its proto (rt_longest_gun_reach's measure): for a weapon not in hand yet.
+static int rt_item_reach(Object* item)
+{
+    Proto* proto;
+    if (item == NULL || item_get_type(item) != ITEM_TYPE_WEAPON || proto_ptr(item->pid, &proto) == -1 || proto == NULL) {
+        return 0;
+    }
+    return proto->item.data.weapon.maxRange1 > proto->item.data.weapon.maxRange2
+        ? proto->item.data.weapon.maxRange1
+        : proto->item.data.weapon.maxRange2;
+}
+
 // True = it is going round this frame (a leg registered); false = chase as before.
 static bool rt_flank_step(RtActor* a, Object* npc, int range)
 {
-    if (rt_longest_gun_reach(npc) > range) {
+    // SQUAD COMMAND: a companion keeping to the weapon he gave it is as close a fighter as that weapon makes it, not
+    // as the longest gun in its pack would (it is not going to draw that one).
+    Object* pin = rt_squad_pin_item(npc);
+    if (pin != NULL) {
+        if (rt_item_reach(pin) > range) {
+            range = rt_item_reach(pin);
+        }
+    } else if (rt_longest_gun_reach(npc) > range) {
         range = rt_longest_gun_reach(npc);
     }
     if (!rt_tactical_ai || range > RT_FLANK_MAX_RANGE || a->target == NULL || !rt_can_walk(npc)
@@ -13578,6 +15125,1276 @@ static bool rt_back_off(RtActor* a, Object* npc, int attackMode)
     return false;
 }
 
+// --- SQUAD ORDERS: THE FIGHT KEEPS TO COMBAT CONTROL'S DISTANCE (Fallout 2 Realtime, 2026-11-11) ---------------
+//
+// His design "B" (2026-11-11, „Obojí, nejdřív B“, a Mass Effect style order set): LT held and a D-pad tap orders every
+// companion at once (gamepad_ui.cc -> combat_rt_squad_order) -- Up ATTACK the locked target first, Down FOLLOW, Left
+// HOLD, Right CHARGE. The last three are vanilla's own COMBAT CONTROL Distance (Stay close / Stay / Charge), written
+// the way the dialogue's panel writes it, so it is saved and shows there. Realtime used to ignore Distance altogether
+// (README "Known"); now the fight keeps to it, by vanilla's rules and numbers (combat_ai.cc
+// _cai_perform_distance_prefs, _ai_move_steps_closer, _ai_move_away, _combat_ai's regroup):
+//
+//   Stay close  fights from within RT_PARTY_STAY_CLOSE_TILES of the dude: goes after nobody farther out, shoots what
+//               it can from there, and is walked back once past the leash and its slack (rt_party_leash).
+//   Stay        never takes a step for the fight -- only its flight (vanilla's _ai_run_away ignores the Distance too)
+//               and the grenade jump still move it: fights what it can hit from its tile, turns toward what comes
+//               (rt_party_hold_look), never follows.
+//   Charge      closes in to the tile beside its target before it attacks, guns too (vanilla _ai_move_closer with
+//               every AP), and skips the tactics that hold back.
+//   Snipe       steps back from a target nearer than 10 tiles as vanilla's rule says (rt_party_snipe_step).
+//   On your own today's realtime fight; with nothing to fight it regroups at 7 tiles, as vanilla.
+//   (none)      a packet with no Distance, and every companion in Fallout 1: today's fight, today's 4 tiles.
+//
+// None of it keeps a fight going for nobody: a companion whose Distance will not let it go after its target lets the
+// target go after RT_PARTY_WAIT_SECONDS (CHASE -> IDLE), and IDLE takes only targets its Distance allows -- one rule on
+// both sides, so no IDLE <-> CHASE churn (the combat-flicker trap: every fight's end runs the map scripts).
+//
+// NOT ported, on purpose: vanilla's Stay-close pull-back skips a companion whose whoHitMe is the dude -- realtime keeps
+// whoHitMe for good, so one stray shot would switch the leash off for the rest of the game; and vanilla's "I cannot get
+// any closer, so I run" (_ai_try_attack below min_to_hit, when the Distance refuses the step) -- a held companion waits
+// for its shot to get better instead of fleeing the fight.
+
+// Its Distance this frame, read off its AI packet (Fallout 2 only), traced when it changes -- the line a test reads
+// to see an order reach it.
+static void rt_party_refresh_dist(RtActor* a, Object* npc)
+{
+    int dist = RT_DIST_NONE;
+#if FALLOUT_RT_GAME == 2
+    if (a->friendly && isPartyMember(npc)) {
+        int d = aiGetDistance(npc);
+        if (d >= 0 && d < DISTANCE_COUNT) {
+            dist = d;
+        }
+    }
+#else
+    // Fallout 1: the Distance an order gave it (RtSquadPref.distance), while it is a party member.
+    if (a->friendly && isPartyMember(npc) && rt_squad_pref_count > 0) {
+        RtSquadPref* p = rt_squad_pref_find(npc->id);
+        if (p != NULL) {
+            dist = p->distance;
+        }
+    }
+#endif
+    // SQUAD COMMAND -- A POST IS "STAY" THERE (GO, 2026-11-12): sent to a tile, it holds that tile as a held companion
+    // holds its own -- no steps for the fight, fights what it can hit from there, turns to what comes -- without the
+    // packet being written: its own Distance is back the moment the post ends.
+    if (a->friendly && rt_squad_post_tile(npc) >= 0) {
+        dist = RT_DIST_STAY;
+    }
+    if (dist != a->party_dist_logged) {
+        if (dist != RT_DIST_NONE || a->party_dist_logged >= 0) {
+            trace_event(TRACE_FLOW, "party-distance", "id=%d pid=%d dist=%s was=%s state=%d t=%.2f", npc->id, npc->pid,
+                rt_dist_name(dist), rt_dist_name(a->party_dist_logged), a->state, rt_clock);
+        }
+        a->party_dist_logged = dist;
+    }
+    a->party_dist = dist;
+}
+
+// How far a party member with nothing to fight may fall behind the dude, by its Distance (_combat_ai), or -1 = never
+// (Stay). With no Distance: today's RT_FOLLOW_TILES.
+static int rt_party_follow_tiles(int dist)
+{
+    switch (dist) {
+    case RT_DIST_STAY_CLOSE:
+        return RT_PARTY_STAY_CLOSE_TILES;
+    case RT_DIST_CHARGE:
+    case RT_DIST_SNIPE:
+    case RT_DIST_ON_YOUR_OWN:
+        return RT_PARTY_REGROUP_TILES;
+    case RT_DIST_STAY:
+        return -1;
+    default:
+        return RT_FOLLOW_TILES;
+    }
+}
+
+// How far it can hit from where it stands, a weapon it has not drawn yet counted (rt_longest_gun_reach: the hit mode
+// reads "punch" until CHASE draws it). Walks its inventory: worked out once per scan, not per candidate.
+static int rt_party_reach(Object* npc)
+{
+    int reach = item_w_range(npc, rt_hit_mode(npc));
+    // SQUAD COMMAND: one keeping to the weapon he gave it reaches as far as that one does -- it will not draw another.
+    Object* pin = rt_squad_pin_item(npc);
+    int gun = pin != NULL ? rt_item_reach(pin) : rt_longest_gun_reach(npc);
+    return gun > reach ? gun : reach;
+}
+
+// Can it hit `tgt` from the tile it stands on? Within its reach (`reach` < 0: worked out here), and anything past the
+// next tile needs a clean line.
+static bool rt_party_can_hit_from_here(Object* npc, Object* tgt, int reach)
+{
+    if (tgt == NULL || tgt->elevation != npc->elevation) {
+        return false;
+    }
+    int dist = obj_dist(npc, tgt);
+    if (dist > (reach >= 0 ? reach : rt_party_reach(npc))) {
+        return false;
+    }
+    return dist <= 1 || !combat_is_shot_blocked(npc, npc->tile, tgt->tile, tgt, NULL);
+}
+
+// May this companion fight `tgt` under its Distance? Stay: only what it can hit from its tile. Stay close: a target
+// within the leash of the dude, wherever, or one it can hit from where it stands while it is itself within the leash
+// and its slack. Every other Distance: anyone, as before. `reach` as rt_party_can_hit_from_here.
+static bool rt_party_target_allowed(RtActor* a, Object* npc, Object* tgt, int reach)
+{
+    if (tgt == NULL) {
+        return false;
+    }
+    if (a->party_dist != RT_DIST_STAY && a->party_dist != RT_DIST_STAY_CLOSE) {
+        return true;
+    }
+    // ATTACK OUTRANKS FOLLOW (2026-11-11, self-played squad-attack: Vic, on his own Stay close, took the focus 20 tiles
+    // out, could not hit it from the leash, let it go, and took it up again 5 s later -- "On it." and nothing). The
+    // order says go and get that one: a Stay-close companion goes after the focus wherever it is, and the leash holds
+    // again once it is dead. HOLD is the exception: Stay means stay, it shoots the focus only from its tile.
+    if (a->party_dist == RT_DIST_STAY_CLOSE && rt_focus_is_for(a, tgt)) {
+        return true;
+    }
+    if (a->party_dist == RT_DIST_STAY || obj_dude == NULL || tgt->elevation != obj_dude->elevation
+        || npc->elevation != obj_dude->elevation) {
+        return rt_party_can_hit_from_here(npc, tgt, reach);
+    }
+    if (obj_dist(tgt, obj_dude) <= RT_PARTY_STAY_CLOSE_TILES) {
+        return true;
+    }
+    return obj_dist(npc, obj_dude) <= RT_PARTY_STAY_CLOSE_TILES + RT_PARTY_LEASH_SLACK
+        && rt_party_can_hit_from_here(npc, tgt, reach);
+}
+
+// THE FOCUS (the ATTACK order). Alive and on this floor; a knocked-out one stays the focus (it lives), but nobody
+// fights it until it comes to (rt_is_combatant).
+static bool rt_focus_live()
+{
+    return rt_squad_focus != NULL && rt_in_registry(rt_squad_focus) && rt_is_targetable(rt_squad_focus);
+}
+
+// SQUAD COMMAND (2026-11-12): ATTACK given to ONE companion is that companion's own focus, before the squad's. A
+// companion told to FOLLOW alone while a squad focus lives ignores the squad's (ignoreSquad) until its next ATTACK --
+// the squad's focus outranks FOLLOW's leash, and "come back" must bring that one back. A live focus is a critter on
+// this floor (the registry) that is still alive.
+static bool rt_focus_obj_live(Object* f)
+{
+    return f != NULL && rt_in_registry(f) && rt_is_targetable(f);
+}
+
+// This companion's focus now: its own, else the squad's, or NULL. Party members on the player's side only.
+static Object* rt_focus_of(const RtActor* a)
+{
+    if (a == NULL || a->obj == NULL || !a->friendly) {
+        return NULL;
+    }
+    RtSquadOrder* o = rt_squad_order_find(a->obj);
+    if (o != NULL && o->focus != NULL && rt_focus_obj_live(o->focus)) {
+        return o->focus;
+    }
+    if (o != NULL && o->ignoreSquad) {
+        return NULL;
+    }
+    return rt_focus_live() ? rt_squad_focus : NULL;
+}
+
+static bool rt_focus_is_for(const RtActor* a, Object* tgt)
+{
+    return tgt != NULL && tgt == rt_focus_of(a);
+}
+
+static void rt_focus_clear(const char* why)
+{
+    if (rt_squad_focus == NULL) {
+        return;
+    }
+    trace_event(TRACE_FLOW, "squad-focus", "off id=%d pid=%d why=%s t=%.2f", rt_squad_focus_id, rt_squad_focus_pid, why,
+        rt_clock);
+    rt_squad_focus = NULL;
+    rt_squad_focus_id = -1;
+    rt_squad_focus_pid = -1;
+}
+
+// A companion's own focus ends (the pointer is never read here: it may be the one being freed).
+static void rt_focus_own_clear(RtSquadOrder* o, const char* why)
+{
+    if (o == NULL || o->focus == NULL) {
+        return;
+    }
+    trace_event(TRACE_FLOW, "squad-focus", "own-off who=%d id=%d pid=%d why=%s t=%.2f", o->id, o->focusId, o->focusPid,
+        why, rt_clock);
+    o->focus = NULL;
+    o->focusId = -1;
+    o->focusPid = -1;
+}
+
+// Every focus ends: the squad's and each companion's own (END COMBAT, a script's terminate_combat, a FOLLOW to all).
+static void rt_focus_clear_all(const char* why)
+{
+    rt_focus_clear(why);
+    for (int i = 0; i < rt_squad_order_count; i++) {
+        rt_focus_own_clear(&rt_squad_orders[i], why);
+        rt_squad_orders[i].ignoreSquad = false;
+    }
+}
+
+// The squad's focus and every companion's own, checked the same way.
+static const char* rt_focus_end_why(Object* f)
+{
+    if (!rt_in_registry(f)) {
+        return "gone";
+    }
+    if (!rt_is_targetable(f)) {
+        return "dead";
+    }
+    if (rt_on_dudes_team(f) || isPartyMember(f)) {
+        return "friend"; // a script put it on his side (Smiley's team change): no enemy any more
+    }
+    return NULL;
+}
+
+// Once a frame: a focus ends with its target's death, or when it leaves this floor (the registry); a companion's own
+// ends too when the companion is no party member any more.
+static void rt_focus_tick()
+{
+    if (rt_squad_focus != NULL) {
+        const char* why = rt_focus_end_why(rt_squad_focus);
+        if (why != NULL) {
+            rt_focus_clear(why);
+        }
+    }
+    for (int i = 0; i < rt_squad_order_count; i++) {
+        RtSquadOrder* o = &rt_squad_orders[i];
+        if (o->focus == NULL) {
+            continue;
+        }
+        const char* why = rt_focus_end_why(o->focus);
+        if (why == NULL && (o->obj == NULL || !rt_in_registry(o->obj) || !isPartyMember(o->obj))) {
+            why = "companion-gone";
+        }
+        if (why != NULL) {
+            rt_focus_own_clear(o, why);
+        }
+    }
+}
+
+// Should this companion go for its focus now -- its own (SQUAD COMMAND), else the squad's? Every companion on the
+// floor that can get at it -- a shot from where it stands, or a way to it (rt_can_reach_or_shoot, a pathfinder
+// search, so asked once a second) -- and whose Distance lets it fight it. Seeing it is not asked for: the order says
+// where it is. One that holds its fire goes for nobody (rt_squad_holds_fire).
+static bool rt_focus_wanted(RtActor* a, Object* npc)
+{
+    Object* f = rt_focus_of(a);
+    if (f == NULL || f == npc || !a->friendly || !isPartyMember(npc) || !rt_is_combatant(f)
+        || f->elevation != npc->elevation || rt_squad_holds_fire(npc)) {
+        return false;
+    }
+    if (!rt_party_target_allowed(a, npc, f)) {
+        return false;
+    }
+    // Inside the chase's own leash (review 2026-11-11): past rt_chase_range + RT_DEAGGRO_MARGIN the top of
+    // rt_update_actor drops the target, and IDLE would pick it straight back -- frozen, every frame, ignoring the
+    // threats round it. The margin is the hysteresis.
+    if (obj_dist(npc, f) > rt_chase_range(npc)) {
+        return false;
+    }
+    if (f == a->party_drop_tgt && rt_clock < a->party_drop_until) {
+        return false; // a held one let it go a moment ago for too poor a shot (rt_party_chase_holds)
+    }
+    // Asked again at once for another focus (its own replacing the squad's, or the other way round).
+    if (rt_clock >= a->focus_check_at || a->focus_checked != f) {
+        a->focus_check_at = rt_clock + RT_FOCUS_CHECK_SECONDS;
+        a->focus_checked = f;
+        a->focus_ok = rt_can_reach_or_shoot(npc, f);
+    }
+    return a->focus_ok;
+}
+
+// The tactics a companion was in the middle of end when an order changes what it does: an overwatch post, a firing
+// position, a lean round a corner, a way round, a wait behind a teammate or at a corner.
+static void rt_party_drop_tactics(RtActor* a, Object* npc)
+{
+    if (a->ow_tile >= 0) {
+        rt_ow_drop(a, npc, "order", false);
+    }
+    a->firepos_tile = -1;
+    a->peek_phase = RT_PEEK_NONE;
+    a->peek_out = -1;
+    a->peek_wait_since = -1.0f;
+    a->flank_tile = -1;
+    a->choke_since = -1.0f;
+    a->corner_hold_start = -1.0f;
+    a->squad_hold_start = -1.0f;
+    a->prebreath_since = -1.0f;
+    a->detour_until = 0.0f;
+}
+
+// A companion in a fight turns on its focus (CHASE / ATTACK): rt_retarget_nearer's resets, and its tactics end.
+static bool rt_focus_take(RtActor* a, Object* npc, const char* why)
+{
+    Object* f = rt_focus_of(a);
+    if (f == NULL || a->target == f || !rt_focus_wanted(a, npc)) {
+        return false;
+    }
+    trace_event(TRACE_FLOW, "squad-focus", "take id=%d pid=%d tgt=%d tgtPid=%d was=%d dist=%d why=%s t=%.2f", npc->id,
+        npc->pid, f->id, f->pid, a->target != NULL ? a->target->id : 0, obj_dist(npc, f), why, rt_clock);
+    a->target = f;
+    a->plan_valid = false;
+    a->no_path_since = -1.0f;
+    a->unperceived_since = -1.0f;
+    a->route_plugged = false;
+    a->party_wait_since = -1.0f;
+    a->party_wait_tgt = NULL;
+    rt_party_drop_tactics(a, npc);
+    return true;
+}
+
+// The in-combat follow's move, shared by the IDLE follow and Stay close's way back: a straight leg at the dude, or the
+// pathfinder's route when the next step is blocked, asked at most once a second (follow_retry_at). `logged` keeps the
+// trace line to one per distance. True = a leg was asked for; false = the way is shut for the moment.
+static bool rt_party_step_to_dude(RtActor* a, Object* npc, int limit, const char* why, int* logged)
+{
+    // One that ran from this fight (DISENGAGING, rt_party_cover_tile) is never walked back to him while it lasts:
+    // trace_2026-11-17_014727 s=75.6, Vic ran 9 tiles straight back into the raiders' fire and stood there.
+    if (rt_engaged && (npc->data.critter.combat.maneuver & CRITTER_MANEUVER_DISENGAGING) != 0) {
+        return false;
+    }
+    int dist = obj_dist(npc, obj_dude);
+
+    // anim.cc bills the mover's ENGINE combat.ap per tile while the combat bit is set and truncates the walk at 0.
+    // That field is not combat_rt's pool (movement never spends the pool), so it is topped up here for the same reason
+    // the chase mover tops it up.
+    npc->data.critter.combat.ap = stat_level(npc, STAT_MAXIMUM_ACTION_POINTS);
+
+    // Same two-way move the chase uses: a straight step is cheap and smooth, but it cannot route around a building,
+    // so hand a blocked step to the pathfinder instead. The result is deliberately NOT fed to rt_note_path_result --
+    // that arms the unreachable latch, which exists to stop an actor re-acquiring a TARGET it cannot path to, and a
+    // follower must keep trying to reach its leader.
+    int stepRot = tile_dir(npc->tile, obj_dude->tile);
+    int stepDest = tile_num_in_direction(npc->tile, stepRot, 1);
+    Object* blocker = stepDest != obj_dude->tile
+        ? obj_blocking_at(npc, stepDest, npc->elevation)
+        : NULL;
+
+    if (*logged != dist) {
+        *logged = dist;
+        trace_event(TRACE_FLOW, "follow-step",
+            "id=%d pid=%d dist=%d blk=%d limit=%d why=%s t=%.2f",
+            npc->id, npc->pid, dist, blocker != NULL ? blocker->pid : -1, limit, why, rt_clock);
+    }
+
+    if (blocker != NULL) {
+        // Ask the pathfinder at most once a second while it keeps saying no -- see RtActor::follow_retry_at. A
+        // success clears nothing because nothing waits.
+        if (rt_clock >= a->follow_retry_at) {
+            if (rt_advance_to_target(npc, obj_dude)) {
+                return true;
+            }
+            a->follow_retry_at = rt_clock + 1.0f;
+        }
+        return false;
+    }
+    rt_step_toward(npc, obj_dude);
+    return true;
+}
+
+// FOLLOW's leash (Stay close), whatever the companion is doing in the fight: past the leash and its slack it walks
+// back toward the dude -- vanilla's _cai_perform_distance_prefs walks a Stay-close party member back to 5 tiles before
+// it fights. Inside the slack one that can shoot keeps shooting (the design: a following one still shoots); one that
+// cannot is walked back by rt_party_chase_holds. True = the walk is this beat; with the way back shut for the moment it
+// fights on from where it is instead of standing there.
+static bool rt_party_leash(RtActor* a, Object* npc)
+{
+    if (a->party_dist != RT_DIST_STAY_CLOSE || a->state == RT_IDLE || !rt_engaged || !rt_is_combatant(obj_dude)
+        || rt_focus_is_for(a, a->target) // after its focus: ATTACK outranks the leash (rt_party_target_allowed)
+        || obj_dude->elevation != npc->elevation || !rt_can_walk(npc)
+        || (npc->data.critter.combat.maneuver & CRITTER_MANEUVER_DISENGAGING) != 0) {
+        return false;
+    }
+    int dist = obj_dist(npc, obj_dude);
+    int limit = RT_PARTY_STAY_CLOSE_TILES + RT_PARTY_LEASH_SLACK;
+    if (dist <= limit) {
+        return false;
+    }
+    if (a->party_leash_logged != dist) {
+        trace_event(TRACE_FLOW, "party-leash", "id=%d pid=%d dist=%d limit=%d state=%d tgt=%d t=%.2f", npc->id, npc->pid,
+            dist, limit, a->state, a->target != NULL ? a->target->id : 0, rt_clock);
+    }
+    if (!rt_party_step_to_dude(a, npc, RT_PARTY_STAY_CLOSE_TILES, "leash", &a->party_leash_logged)) {
+        return false;
+    }
+    a->party_wait_since = -1.0f; // walking back is not waiting on its target
+    return true;
+}
+
+// HOLD keeps its tile, not its eyes shut (the design of 2026-11-11: a held companion with nothing in range still turns
+// and fights what comes). Vanilla sight is a facing cone (PE x 5 in front, PE x 2 behind in a fight), and one that may
+// not take a step could stand with its back to the enemy coming at it. With nothing it may fight, it turns toward the
+// nearest enemy already after his side within its reach; rt_party_pick takes that one once it is in sight and in reach.
+static void rt_party_hold_look(RtActor* a, Object* npc)
+{
+    if (rt_clock < a->party_look_at || anim_busy(npc) != 0 || critter_is_prone(npc)) {
+        return;
+    }
+    a->party_look_at = rt_clock + RT_PARTY_LOOK_SECONDS;
+    int reach = rt_party_reach(npc);
+    Object* best = NULL;
+    int bestDist = INT_MAX;
+    for (int i = 0; i < rt_actor_count; i++) {
+        Object* e = rt_actors[i].obj;
+        if (!rt_actors[i].hostile || !rt_is_combatant(e) || e->elevation != npc->elevation) {
+            continue;
+        }
+        // rt_nearest_hostile's rule: one fighting somebody, not a peaceful critter flagged hostile for a moment.
+        if (!rt_threatens_player_side(e) && e->data.critter.combat.whoHitMe == NULL) {
+            continue;
+        }
+        int d = obj_dist(npc, e);
+        if (d > reach || d >= bestDist || is_within_perception(npc, e)) {
+            continue;
+        }
+        best = e;
+        bestDist = d;
+    }
+    if (best == NULL) {
+        return;
+    }
+    int toward = tile_dir(npc->tile, best->tile);
+    if (toward == npc->rotation) {
+        return;
+    }
+    trace_event(TRACE_FLOW, "party-look", "id=%d pid=%d rot=%d->%d tgt=%d dist=%d t=%.2f", npc->id, npc->pid,
+        npc->rotation, toward, best->id, bestDist, rt_clock);
+    rt_look_set_rotation(npc, toward);
+}
+
+// The IDLE companion's next target: the squad's focus first (rt_focus_wanted); then, under a Distance that limits where
+// it may go (Stay, Stay close), the nearest enemy it sees AND may fight; otherwise today's pick, the nearest enemy if
+// it sees it (rt_nearest_hostile).
+static Object* rt_party_pick(RtActor* a, Object* npc)
+{
+    if (rt_focus_wanted(a, npc)) {
+        return rt_focus_of(a);
+    }
+    if (a->party_dist != RT_DIST_STAY && a->party_dist != RT_DIST_STAY_CLOSE) {
+        Object* enemy = rt_nearest_hostile(npc);
+        return enemy != NULL && is_within_perception(npc, enemy) ? enemy : NULL;
+    }
+    Object* best = NULL;
+    int bestDist = INT_MAX;
+    int range = rt_chase_range(npc);
+    int reach = rt_party_reach(npc);
+    for (int i = 0; i < rt_actor_count; i++) {
+        Object* e = rt_actors[i].obj;
+        if (!rt_actors[i].hostile || !rt_is_combatant(e) || e->elevation != npc->elevation) {
+            continue;
+        }
+        if (!rt_threatens_player_side(e) && e->data.critter.combat.whoHitMe == NULL) {
+            continue;
+        }
+        if (e == a->party_drop_tgt && rt_clock < a->party_drop_until) {
+            continue; // let go of a moment ago for too poor a shot (rt_party_chase_holds)
+        }
+        int d = obj_dist(npc, e);
+        if (d > range || d >= bestDist || !is_within_perception(npc, e) || !rt_party_target_allowed(a, npc, e, reach)) {
+            continue;
+        }
+        best = e;
+        bestDist = d;
+    }
+    return best;
+}
+
+// CHASE under a Distance that limits where a companion may go. True = it does not go after its target this frame: on
+// HOLD it stands; on FOLLOW, with its target out past the leash, it stands where it is -- or, out past the leash itself,
+// walks back toward the dude (the design: come back toward him, fight from there). After RT_PARTY_WAIT_SECONDS of that
+// the target is let go (CHASE -> IDLE): the stop rule would never end it, the companion still perceives its target,
+// and a fight would stay on for a target nobody goes after.
+static bool rt_party_chase_holds(RtActor* a, Object* npc, bool closeForHit)
+{
+    bool stay = a->party_dist == RT_DIST_STAY;
+    if (!stay && a->party_dist != RT_DIST_STAY_CLOSE) {
+        return false;
+    }
+    const char* why;
+    if (stay) {
+        why = closeForHit ? "stay-poor-shot" : "stay";
+    } else {
+        if (obj_dude == NULL || rt_focus_is_for(a, a->target)
+            || (a->target->elevation == obj_dude->elevation && obj_dist(a->target, obj_dude) <= RT_PARTY_STAY_CLOSE_TILES)) {
+            a->party_wait_since = -1.0f;
+            return false; // its fight is beside him, or it is the squad's focus: go
+        }
+        why = "outside";
+    }
+
+    if (a->party_wait_tgt != a->target || a->party_wait_since < 0.0f) {
+        a->party_wait_tgt = a->target;
+        a->party_wait_since = rt_clock;
+        trace_event(TRACE_FLOW, "party-hold", "id=%d pid=%d tile=%d tgt=%d tgtPid=%d dist=%d dude=%d why=%s t=%.2f",
+            npc->id, npc->pid, npc->tile, a->target->id, a->target->pid, obj_dist(npc, a->target),
+            obj_dude != NULL ? obj_dist(npc, obj_dude) : -1, why, rt_clock);
+    }
+    a->no_path_since = -1.0f; // holding is not failing to route
+
+    if (rt_clock - a->party_wait_since >= RT_PARTY_WAIT_SECONDS) {
+        // One its Distance still allows -- it is in reach, the shot is just too poor (min_to_hit wants it closer) -- is
+        // not taken up again for a while: IDLE would pick it straight back, and a companion that is the only one in the
+        // fight would start and end it every RT_PARTY_WAIT_SECONDS (each end runs the map scripts).
+        bool stillAllowed = rt_party_target_allowed(a, npc, a->target);
+        if (stillAllowed) {
+            a->party_drop_tgt = a->target;
+            a->party_drop_until = rt_clock + RT_PARTY_REPICK_SECONDS;
+        }
+        trace_event(TRACE_FLOW, "party-drop", "id=%d pid=%d tgt=%d tgtPid=%d dist=%d why=%s allowed=%d t=%.2f", npc->id,
+            npc->pid, a->target->id, a->target->pid, obj_dist(npc, a->target), why, stillAllowed ? 1 : 0, rt_clock);
+        a->state = RT_IDLE;
+        a->target = NULL;
+        a->unperceived_since = -1.0f;
+        a->party_wait_since = -1.0f;
+        a->party_wait_tgt = NULL;
+        return true;
+    }
+
+    if (!stay && npc->elevation == obj_dude->elevation && rt_can_walk(npc)
+        && obj_dist(npc, obj_dude) > RT_PARTY_STAY_CLOSE_TILES) {
+        rt_party_step_to_dude(a, npc, RT_PARTY_STAY_CLOSE_TILES, "back", &a->party_leash_logged);
+    }
+    return true;
+}
+
+// CHARGE's line, once per target, as a charging companion goes in (the proof a test reads).
+static void rt_party_note_charge(RtActor* a, Object* npc, int range)
+{
+    if (a->party_charge_logged == a->target) {
+        return;
+    }
+    a->party_charge_logged = a->target;
+    trace_event(TRACE_FLOW, "party-charge", "id=%d pid=%d tgt=%d tgtPid=%d dist=%d range=%d t=%.2f", npc->id, npc->pid,
+        a->target->id, a->target->pid, obj_dist(npc, a->target), range, rt_clock);
+}
+
+// CHARGE THAT CANNOT GET IN (review 2026-11-11): vanilla's _ai_move_closer walks as far as it can and _ai_try_attack
+// then fires from wherever that is. Here the way to the tile beside its target can be shut -- a body in the only gap,
+// a crowd round the target, no route at all -- and a gunner that must stand beside it before it fires never fired.
+// So for RT_PARTY_CHARGE_RETRY_SECONDS it fights at its weapon's reach, as any companion would, then goes in again.
+// The route it failed to find is not counted against the target: it can still be shot.
+static void rt_party_charge_stuck(RtActor* a, Object* npc, const char* why)
+{
+    if (a->party_dist != RT_DIST_CHARGE || rt_clock < a->party_charge_stuck_until) {
+        return;
+    }
+    a->party_charge_stuck_until = rt_clock + RT_PARTY_CHARGE_RETRY_SECONDS;
+    a->no_path_since = -1.0f;
+    trace_event(TRACE_FLOW, "party-charge-stuck", "id=%d pid=%d tgt=%d dist=%d why=%s t=%.2f", npc->id, npc->pid,
+        a->target != NULL ? a->target->id : 0, a->target != NULL ? obj_dist(npc, a->target) : -1, why, rt_clock);
+}
+
+// _combatai_rating, the strength vanilla's Snipe weighs: the most damage it can do -- its melee damage, or the most
+// either hand's weapon does -- plus its armour class; 0 for one dead or knocked out.
+static int rt_party_rating(Object* critter)
+{
+    if (critter == NULL || !rt_is_critter(critter)
+        || (critter->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT)) != 0) {
+        return 0;
+    }
+    int best = stat_level(critter, STAT_MELEE_DAMAGE);
+    Object* hands[2] = { inven_right_hand(critter), inven_left_hand(critter) };
+    for (int h = 0; h < 2; h++) {
+        int lo;
+        int hi;
+        if (hands[h] != NULL && item_get_type(hands[h]) == ITEM_TYPE_WEAPON
+            && item_w_damage_min_max(hands[h], &lo, &hi) != -1 && best < hi) {
+            best = hi;
+        }
+    }
+    return best + stat_level(critter, STAT_ARMOR_CLASS);
+}
+
+// SNIPE (vanilla _cai_perform_distance_prefs, with the sfall fix CE carries): a target nearer than 10 tiles is backed
+// away from -- always when no points are left over after one primary attack, and with points to spare only when those
+// and the distance together still come short of 5 and the target rates higher (rt_party_rating). The way back is
+// _ai_move_away's: straight away from the target, else 60 degrees to either side, the longest leg that has a route.
+// Asked where vanilla asks it, before the attack; a leg of RT_PARTY_SNIPE_LEG tiles at most and one every
+// RT_PARTY_SNIPE_PAUSE (vanilla once a turn) -- the pool refills as it goes, and it looks again from where it stops.
+// True = it stepped back this beat.
+static bool rt_party_snipe_step(RtActor* a, Object* npc)
+{
+    Object* target = a->target;
+    if (a->party_dist != RT_DIST_SNIPE || target == NULL || rt_clock < a->party_snipe_at || !rt_can_walk(npc)
+        || (npc->flags & OBJECT_MULTIHEX) != 0) {
+        return false;
+    }
+    int dist = obj_dist(npc, target);
+    if (dist >= RT_PARTY_SNIPE_TILES) {
+        return false;
+    }
+    // Vanilla weighs it on the turn's points, full at its start (review 2026-11-11): the realtime pool is near empty
+    // after every shot, which made every sniper back off from everything.
+    int spare = stat_level(npc, STAT_MAXIMUM_ACTION_POINTS) - rt_ap_cost(npc, HIT_MODE_RIGHT_WEAPON_PRIMARY);
+    int mine = -1;
+    int theirs = -1;
+    bool away = spare <= 0;
+    if (!away && spare + dist - 1 < 5) {
+        mine = rt_party_rating(npc);
+        theirs = rt_party_rating(target);
+        away = mine < theirs;
+    }
+    if (!away) {
+        return false;
+    }
+    a->party_snipe_at = rt_clock + RT_PARTY_SNIPE_PAUSE;
+
+    static const int fan[3] = { 0, 1, 5 };
+    int rotation = tile_dir(target->tile, npc->tile);
+    int dest = -1;
+    for (int len = RT_PARTY_SNIPE_LEG; len > 0 && dest < 0; len--) {
+        for (int k = 0; k < 3; k++) {
+            int t = tile_num_in_direction(npc->tile, (rotation + fan[k]) % ROTATION_COUNT, len);
+            if (t < 0 || t == npc->tile || obj_blocking_at(npc, t, npc->elevation) != NULL
+                || map_tile_is_background(t, npc->elevation)) {
+                continue;
+            }
+            int steps = make_path(npc, npc->tile, t, NULL, 1);
+            if (steps > 0 && steps <= len + 2) {
+                dest = t;
+                break;
+            }
+        }
+    }
+    bool moved = dest >= 0 && rt_walk_to(npc, dest, "snipe", false);
+    trace_event(TRACE_FLOW, "party-snipe", "id=%d pid=%d tgt=%d dist=%d ap=%d spare=%d rating=%d vs=%d to=%d moved=%d t=%.2f",
+        npc->id, npc->pid, target->id, dist, a->ap, spare, mine, theirs, dest, moved ? 1 : 0, rt_clock);
+    return moved;
+}
+
+// A companion that took an order acts on it at once: the 30 s unreachable latch is lifted (it would keep a held or a
+// following one frozen on its tile), a wait and a look start over, the tactics it was in the middle of end, and in a
+// fight a walk it was on is cut -- otherwise the order lands only where that leg ends. HOLD cuts any walk ("they stay
+// where they are"), the others the walks of the fight (an idle follower's walk to the dude is still wanted). Not a
+// flight: vanilla's flight ignores the Distance, and a cut leg snaps the body to its tile.
+static void rt_party_take_order(RtActor* a, Object* npc, bool hold)
+{
+    a->unreachable_until = 0.0f;
+    a->party_wait_since = -1.0f;
+    a->party_wait_tgt = NULL;
+    a->party_drop_tgt = NULL;
+    a->party_drop_until = 0.0f;
+    a->party_look_at = 0.0f;
+    a->party_snipe_at = 0.0f;
+    a->party_charge_logged = NULL;
+    a->party_charge_stuck_until = 0.0f;
+    a->focus_check_at = 0.0f;
+    rt_party_drop_tactics(a, npc);
+    int anim = FID_ANIM_TYPE(npc->fid);
+    if (rt_engaged && !a->fleeing && (hold || a->state != RT_IDLE) && (anim == ANIM_WALK || anim == ANIM_RUNNING)) {
+        int cut = anim_end_moves(npc);
+        if (cut > 0) {
+            trace_event(TRACE_FLOW, "squad-walk-cut", "id=%d pid=%d sequences=%d hold=%d t=%.2f", npc->id, npc->pid, cut,
+                hold ? 1 : 0, rt_clock);
+        }
+    }
+}
+
+// --- SQUAD COMMAND: WHAT THE ORDERS LEAVE BEHIND (Fallout 2 Realtime, 2026-11-12, his design "A") ----------------
+//
+// The orders are given at the bottom of the file (rt_squad_command, from the squad command mode and design B's LT +
+// D-pad); here is what a companion then does about them, each a step of rt_update_actor in vanilla's turn order,
+// after its script and its flight:
+//   HEAL ME    rt_squad_heal_step    it comes to him and doses him with its best healing item at once -- the medic's
+//                                    dose (rt_medic_dose), past the beat's 50 % threshold, its cooldown and "stop
+//                                    patching me up": he asked. In a fight the heal comes in over time, as any drug's.
+//   WEAPON     rt_squad_weapon_step  the weapon he gave it goes in its hand, and the AI keeps to it (rt_squad_pin_item).
+//   GO         rt_squad_post_step    it walks to its post and holds it: Distance "Stay" there (rt_party_refresh_dist).
+//   HOLD FIRE  rt_squad_holds_fire   it starts no attack -- a fight it is in is dropped at the top of rt_update_actor,
+//                                    its idle pick takes nobody, the arbiter skips it, END COMBAT does not wait on it --
+//                                    and still follows, flees, heals, keeps its Distance and its post.
+//   NO HEALING rt_medic_patient      its medic beat passes him over (the dialogue's "stop patching me up", the same
+//                                    state, 2026-11-13): it still doses itself and the others, and HEAL ME still works.
+// None of it is a fight: a companion on its way to a post or to him with a stimpak stays IDLE (or keeps the state it
+// had), so none of these orders starts a fight, or keeps one on, for nobody.
+
+// GO to every companion: the GO tile goes to the nearest of them, the others to the nearest free tiles round it within
+// RT_SQUAD_GO_SPREAD, one each, each a tile it has a route to -- at most RT_SQUAD_GO_TRIES pathfinder searches a
+// companion, each one up to 12000 nodes (pathfinder-reach.md).
+#define RT_SQUAD_GO_SPREAD 2
+#define RT_SQUAD_GO_TRIES 4
+// Out of a fight a companion RUNS to a post farther than this; nearer, and in a fight, it walks. Vanilla's party follow
+// runs past twice the distance it follows at (2 x 3FD/2, 18 tiles at its default FD 6); an order is answered sooner.
+#define RT_SQUAD_GO_RUN_TILES 8
+// HEAL ME gives up -- "Can't reach you." -- when it has not reached him in this long: a dude who keeps walking away, a
+// way blocked a step at a time. A way shut outright gives up sooner, after the chase's RT_NO_PATH_GIVEUP_SECONDS.
+#define RT_SQUAD_HEAL_MAX_SECONDS 30.0f
+// A companion holding its fire looks at the enemy it would have taken this often -- only to trace the refusal.
+#define RT_SQUAD_FIRE_LOOK_SECONDS 1.0f
+
+// One short line over a companion's head, as design B's orders say theirs (combatai_float_line: the font and colours
+// of its AI packet). A writable copy: the text object writes into the string.
+// Who said the last order's line (rt_squad_say) -- the squad mode, which stays open after an order since 2026-11-17,
+// moves that one's green name aside so the line floating over his head shows. Forgotten with every object (rt_forget).
+static Object* rt_squad_last_speaker = NULL;
+
+Object* combat_rt_squad_last_speaker()
+{
+    return rt_squad_last_speaker;
+}
+
+static void rt_squad_say(Object* c, const char* text)
+{
+    rt_squad_last_speaker = NULL;
+    if (c == NULL || text == NULL || c->elevation != map_elevation) {
+        return;
+    }
+    rt_squad_last_speaker = c;
+    char line[32];
+    snprintf(line, sizeof(line), "%s", text);
+    combatai_float_line(c, line);
+}
+
+// An order that sends a companion somewhere (GO, HEAL ME) cuts the walk it is on, in a fight or out of one -- its party
+// script's follow, a chase leg -- or the order would land only where that leg ends. Not a flight's: vanilla's flight
+// takes no orders, and a cut leg snaps the body to its tile.
+static void rt_squad_cut_walk(RtActor* a, Object* npc, const char* why)
+{
+    if (npc == NULL || (a != NULL && a->fleeing)) {
+        return;
+    }
+    int anim = FID_ANIM_TYPE(npc->fid);
+    if (anim != ANIM_WALK && anim != ANIM_RUNNING) {
+        return;
+    }
+    int cut = anim_end_moves(npc);
+    if (cut > 0) {
+        trace_event(TRACE_FLOW, "squad-walk-cut", "id=%d pid=%d sequences=%d why=%s t=%.2f", npc->id, npc->pid, cut, why,
+            rt_clock);
+    }
+}
+
+// --- GO: THE POST ---
+
+static void rt_squad_post_set(Object* c, int tile, const char* why)
+{
+    RtSquadOrder* o = rt_squad_order_get(c);
+    if (o == NULL) {
+        return;
+    }
+    o->postTile = tile;
+    o->postElev = c->elevation;
+    o->postSince = rt_clock;
+    o->postNoRouteSince = -1.0f;
+    o->postRetryAt = 0.0f;
+    o->postArrived = false;
+    o->postKeptLogged = false;
+    o->followHeldLogged = false;
+    trace_event(TRACE_FLOW, "squad-post", "set id=%d pid=%d tile=%d from=%d dist=%d why=%s t=%.2f", c->id, c->pid, tile,
+        c->tile, tile_dist(c->tile, tile), why, rt_clock);
+}
+
+// The post ends: its own Distance is back on the next frame (rt_party_refresh_dist). Never reads the companion.
+static void rt_squad_post_end(RtSquadOrder* o, const char* why)
+{
+    if (o == NULL || o->postTile < 0) {
+        return;
+    }
+    trace_event(TRACE_FLOW, "squad-post", "end id=%d pid=%d tile=%d held=%.2f why=%s t=%.2f", o->id, o->pid, o->postTile,
+        rt_clock - o->postSince, why, rt_clock);
+    o->postTile = -1;
+    o->postElev = -1;
+    o->postArrived = false;
+    o->followHeldLogged = false;
+}
+
+// GO, every beat: on its post -- or beside it while somebody else stands on it -- it holds: the state machine below
+// runs as Stay at that tile. Off it, it walks there (back again after a flight, a grenade jump or a shove), and a way
+// shut for RT_NO_PATH_GIVEUP_SECONDS ends the post: "Can't get there." A floor change ends it too (the party is moved
+// with the dude, _partyMemberSyncPosition, and no hook here sees it), and so does leaving the party. True = this beat
+// was the walk, or the wait for the next try at one: on its way to a post it fights nobody.
+static bool rt_squad_post_step(RtActor* a, Object* npc)
+{
+    RtSquadOrder* o = rt_squad_order_find(npc);
+    if (o == NULL || o->postTile < 0) {
+        return false;
+    }
+    if (!a->friendly || !isPartyMember(npc)) {
+        rt_squad_post_end(o, "left-party");
+        return false;
+    }
+    if (npc->elevation != o->postElev) {
+        rt_squad_post_end(o, "floor");
+        return false;
+    }
+
+    bool on = npc->tile == o->postTile;
+    bool beside = !on && tile_dist(npc->tile, o->postTile) <= 1
+        && obj_blocking_at(npc, o->postTile, npc->elevation) != NULL;
+    if (on || beside) {
+        if (!o->postArrived) {
+            o->postArrived = true;
+            trace_event(TRACE_FLOW, "squad-post", "arrive id=%d pid=%d tile=%d at=%d took=%.2f t=%.2f", npc->id, npc->pid,
+                o->postTile, npc->tile, rt_clock - o->postSince, rt_clock);
+        }
+        o->postNoRouteSince = -1.0f;
+        // The proof that a post holds out of a fight: he is farther off than the party's own follow lets a companion
+        // stay behind (vanilla's regroup distance), and it is still on its post.
+        if (!o->postKeptLogged && !rt_engaged && obj_dude != NULL && obj_dude->elevation == npc->elevation
+            && obj_dist(npc, obj_dude) > RT_PARTY_REGROUP_TILES) {
+            o->postKeptLogged = true;
+            trace_event(TRACE_FLOW, "squad-post", "kept id=%d pid=%d tile=%d dude=%d t=%.2f", npc->id, npc->pid,
+                o->postTile, obj_dist(npc, obj_dude), rt_clock);
+        }
+        return false;
+    }
+    if (o->postArrived) {
+        o->postArrived = false;
+        trace_event(TRACE_FLOW, "squad-post", "off id=%d pid=%d tile=%d at=%d t=%.2f", npc->id, npc->pid, o->postTile,
+            npc->tile, rt_clock);
+    }
+
+    // A flight is its own (vanilla's flight ignores the Distance); one that ran from this fight sits the rest of it
+    // out where it stopped, and walks back once the fight is over (the bookends clear DISENGAGING).
+    if (a->fleeing || (npc->data.critter.combat.maneuver & CRITTER_MANEUVER_DISENGAGING) != 0) {
+        return false;
+    }
+    if (!rt_can_walk(npc)) {
+        rt_squad_post_end(o, "cannot-walk");
+        rt_squad_say(npc, "Can't get there.");
+        return false;
+    }
+    if (rt_clock < o->postRetryAt) {
+        return true;
+    }
+
+    int dist = tile_dist(npc->tile, o->postTile);
+    bool run = !rt_engaged && dist > RT_SQUAD_GO_RUN_TILES;
+    if (rt_walk_to(npc, o->postTile, "squad-go", run)) {
+        o->postNoRouteSince = -1.0f;
+        // A walk the way ends early (a body steps into it) is asked for again only after the plugged-route pause: the
+        // route is a pathfinder search, never one a frame.
+        o->postRetryAt = rt_clock + RT_ROUTE_PLUGGED_RETRY_SECONDS;
+        trace_event(TRACE_FLOW, "squad-post", "walk id=%d pid=%d tile=%d from=%d dist=%d run=%d fight=%d t=%.2f", npc->id,
+            npc->pid, o->postTile, npc->tile, dist, run ? 1 : 0, rt_engaged ? 1 : 0, rt_clock);
+        return true;
+    }
+
+    // No route this time: the bodies in the way may move (a doorway), so it asks again, and only a way shut for the
+    // chase's own give-up time ends the post.
+    if (o->postNoRouteSince < 0.0f) {
+        o->postNoRouteSince = rt_clock;
+    }
+    o->postRetryAt = rt_clock + RT_ROUTE_PLUGGED_RETRY_SECONDS;
+    if (rt_clock - o->postNoRouteSince >= RT_NO_PATH_GIVEUP_SECONDS) {
+        rt_squad_post_end(o, "no-route");
+        rt_squad_say(npc, "Can't get there.");
+        return false;
+    }
+    return true;
+}
+
+// --- HEAL ME ---
+
+// HEAL ME's item: his own order for his heal button (gamepad_ui's gpui_heal_order -- Stimpak, Super Stimpak, Fallout
+// 2's Healing Powder), then a kit: Fallout 2's two at +40 to the critical, then the medic beat's Doctor's Bag and First
+// Aid Kit. Bipeds only, ai_check_drugs' own gate -- Dogmeat, the robots and Goris never open a kit. NULL = nothing.
+// (The medic beat keeps its own rt_find_healing_item: what every NPC heals with is not changed by this order.)
+static Object* rt_squad_heal_item(Object* healer, RtHealKind* kind)
+{
+    *kind = RT_HEAL_NONE;
+    if (healer == NULL || !rt_is_critter(healer) || critter_body_type(healer) != BODY_TYPE_BIPED) {
+        return NULL;
+    }
+    static const int drugs[] = {
+        PROTO_ID_STIMPACK,
+        PROTO_ID_SUPER_STIMPACK,
+#if FALLOUT_RT_GAME == 2
+        PROTO_ID_HEALING_POWDER,
+#endif
+    };
+    static const int kits[] = {
+#if FALLOUT_RT_GAME == 2
+        PROTO_ID_PARAMEDICS_BAG,
+        PROTO_ID_FIELD_MEDIC_FIRST_AID_KIT,
+#endif
+        PROTO_ID_DOCTORS_BAG,
+        PROTO_ID_FIRST_AID_KIT,
+    };
+    Inventory* inventory = &(healer->data.inventory);
+    for (size_t k = 0; k < sizeof(drugs) / sizeof(drugs[0]); k++) {
+        for (int i = 0; i < inventory->length; i++) {
+            Object* item = inventory->items[i].item;
+            if (item != NULL && item->pid == drugs[k] && item_get_type(item) == ITEM_TYPE_DRUG) {
+                *kind = RT_HEAL_DRUG;
+                return item;
+            }
+        }
+    }
+    for (size_t k = 0; k < sizeof(kits) / sizeof(kits[0]); k++) {
+        for (int i = 0; i < inventory->length; i++) {
+            Object* item = inventory->items[i].item;
+            if (item != NULL && item->pid == kits[k]) {
+                *kind = RT_HEAL_KIT;
+                return item;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void rt_squad_heal_end(RtSquadOrder* o, const char* why)
+{
+    if (o == NULL || !o->healing) {
+        return;
+    }
+    trace_event(TRACE_FLOW, "squad-heal", "end id=%d pid=%d why=%s took=%.2f t=%.2f", o->id, o->pid, why,
+        rt_clock - o->healSince, rt_clock);
+    o->healing = false;
+    o->healStuckSince = -1.0f;
+    o->healWaitLogged = false;
+    o->followHeldLogged = false;
+}
+
+// HEAL ME, every beat until it is done: within the medic's reach of him (RT_MEDIC_ALLY_TILES) it doses him with its best
+// healing item the moment it has the medic's RT_MEDIC_AP_COST; farther off it walks to him -- the in-fight follow's
+// move (rt_party_step_to_dude: straight legs, the pathfinder round what blocks one), which no Distance, post or hold
+// keeps it from. A way shut for RT_NO_PATH_GIVEUP_SECONDS, or RT_SQUAD_HEAL_MAX_SECONDS without reaching him, gives
+// up: "Can't reach you." He healed by other means, out cold or on another floor ends it quietly; its last item gone,
+// "No meds." True = this beat was the heal's: on its way it fights nobody.
+static bool rt_squad_heal_step(RtActor* a, Object* npc)
+{
+    RtSquadOrder* o = rt_squad_order_find(npc);
+    if (o == NULL || !o->healing) {
+        return false;
+    }
+    if (!a->friendly || !isPartyMember(npc)) {
+        rt_squad_heal_end(o, "left-party");
+        return false;
+    }
+    if (obj_dude == NULL || !rt_is_combatant(obj_dude) || obj_dude->elevation != npc->elevation) {
+        rt_squad_heal_end(o, "dude");
+        return false;
+    }
+    if (rt_hp_with_heal(obj_dude) >= stat_level(obj_dude, STAT_MAXIMUM_HIT_POINTS)) {
+        rt_squad_heal_end(o, "full");
+        return false;
+    }
+    RtHealKind kind;
+    Object* item = rt_squad_heal_item(npc, &kind);
+    if (item == NULL) {
+        rt_squad_heal_end(o, "no-meds");
+        rt_squad_say(npc, "No meds.");
+        return false;
+    }
+
+    int dist = obj_dist(npc, obj_dude);
+    if (dist <= RT_MEDIC_ALLY_TILES) {
+        if (a->ap < RT_MEDIC_AP_COST) {
+            if (!o->healWaitLogged) {
+                o->healWaitLogged = true;
+                trace_event(TRACE_FLOW, "squad-heal", "wait id=%d pid=%d ap=%d need=%d dist=%d t=%.2f", npc->id, npc->pid,
+                    a->ap, RT_MEDIC_AP_COST, dist, rt_clock);
+            }
+            return true;
+        }
+        rt_look_set_rotation(npc, tile_dir(npc->tile, obj_dude->tile));
+        int itemPid = item->pid;
+        int hpBefore = critter_get_hits(obj_dude);
+        bool dosed = rt_medic_dose(a, npc, obj_dude, item, kind, "heal-me");
+        trace_event(TRACE_FLOW, "squad-heal", "dose id=%d pid=%d item=%d kind=%d ok=%d hp=%d->%d pool=%d dist=%d t=%.2f",
+            npc->id, npc->pid, itemPid, (int)kind, dosed ? 1 : 0, hpBefore, critter_get_hits(obj_dude),
+            combat_rt_heal_left(), dist, rt_clock);
+        rt_squad_heal_end(o, dosed ? "dosed" : "refused");
+        if (dosed) {
+            rt_intent_hint(a, RT_INTENT_HEAL, "heal-me", 3.0f);
+        }
+        return true;
+    }
+
+    if (rt_clock - o->healSince >= RT_SQUAD_HEAL_MAX_SECONDS || !rt_can_walk(npc)) {
+        rt_squad_heal_end(o, rt_can_walk(npc) ? "timeout" : "cannot-walk");
+        rt_squad_say(npc, "Can't reach you.");
+        return false;
+    }
+    if (rt_party_step_to_dude(a, npc, RT_MEDIC_ALLY_TILES, "heal", &o->healLogged)) {
+        o->healStuckSince = -1.0f;
+    } else if (o->healStuckSince < 0.0f) {
+        o->healStuckSince = rt_clock;
+    } else if (rt_clock - o->healStuckSince >= RT_NO_PATH_GIVEUP_SECONDS) {
+        rt_squad_heal_end(o, "no-route");
+        rt_squad_say(npc, "Can't reach you.");
+        return false;
+    }
+    return true;
+}
+
+// --- WEAPON: HIS PICK ---
+
+// The WEAPON wheel's rule for what a companion can hold: a weapon its body has the art for -- the take-out art inven_wield
+// itself refuses on (and leaves its registration open: gpui_weapon_equip pre-checks it the same way), the attack art
+// vanilla's _ai_can_use_weapon asks for, and the STAND pose rt_sync_weapon_fid needs -- and nothing two-handed under a
+// crippled arm, nor anything with both arms crippled (_ai_can_use_weapon).
+static bool rt_squad_weapon_holdable(Object* c, Object* item)
+{
+    if (c == NULL || item == NULL || !rt_is_critter(c) || item_get_type(item) != ITEM_TYPE_WEAPON) {
+        return false;
+    }
+    int results = c->data.critter.combat.results;
+    if ((results & DAM_CRIP_ARM_LEFT) != 0 && (results & DAM_CRIP_ARM_RIGHT) != 0) {
+        return false;
+    }
+#if FALLOUT_RT_GAME == 2
+    if ((results & (DAM_CRIP_ARM_LEFT | DAM_CRIP_ARM_RIGHT)) != 0 && weaponIsTwoHanded(item)) {
+        return false;
+    }
+#endif
+    int code = item_w_anim_code(item);
+    if (!art_exists(art_id(OBJ_TYPE_CRITTER, c->fid & 0xFFF, item_w_anim_weap(item, HIT_MODE_RIGHT_WEAPON_PRIMARY), code,
+            c->rotation + 1))) {
+        return false;
+    }
+    return code == 0 || art_exists(art_id(OBJ_TYPE_CRITTER, c->fid & 0xFFF, ANIM_STAND, code, c->rotation + 1));
+}
+
+// Can it fire it: rounds in it, or rounds for it in its pack? A weapon with no magazine (melee, thrown) always can.
+static bool rt_squad_weapon_loaded(Object* c, Object* item)
+{
+    return item_w_max_ammo(item) <= 0 || item_w_curr_ammo(item) > 0 || rt_npc_has_ammo_for(c, item);
+}
+
+#define RT_SQUAD_PIN_OK 0
+#define RT_SQUAD_PIN_DRY 1 // carried, none of it can fire
+#define RT_SQUAD_PIN_GONE 2 // not carried
+#define RT_SQUAD_PIN_ART 3 // carried, it cannot hold it now (a crippled arm)
+
+// An item of the pinned pid it can use right now -- the one in its hand first, then a loaded one, then one it can
+// load -- or NULL, and `why` says why not (RT_SQUAD_PIN_*). Another copy of the same weapon counts: the next spear.
+static Object* rt_squad_pin_find(Object* npc, int pid, int* why)
+{
+    int dummy;
+    if (why == NULL) {
+        why = &dummy;
+    }
+    *why = RT_SQUAD_PIN_GONE;
+    Object* hand = inven_right_hand(npc);
+    Object* best = NULL;
+    int bestRank = 0;
+    Inventory* inventory = &(npc->data.inventory);
+    for (int i = 0; i < inventory->length; i++) {
+        Object* item = inventory->items[i].item;
+        if (item == NULL || item->pid != pid || item_get_type(item) != ITEM_TYPE_WEAPON) {
+            continue;
+        }
+        if (!rt_squad_weapon_holdable(npc, item)) {
+            if (*why == RT_SQUAD_PIN_GONE) {
+                *why = RT_SQUAD_PIN_ART;
+            }
+            continue;
+        }
+        if (!rt_squad_weapon_loaded(npc, item)) {
+            *why = RT_SQUAD_PIN_DRY;
+            continue;
+        }
+        int rank = item == hand ? 3 : (item_w_max_ammo(item) <= 0 || item_w_curr_ammo(item) > 0 ? 2 : 1);
+        if (rank > bestRank) {
+            best = item;
+            bestRank = rank;
+        }
+    }
+    if (best != NULL) {
+        *why = RT_SQUAD_PIN_OK;
+    }
+    return best;
+}
+
+static Object* rt_squad_pin_item(Object* npc)
+{
+    if (npc == NULL || rt_squad_pref_count == 0) {
+        return NULL;
+    }
+    RtSquadPref* p = rt_squad_pref_find(npc->id);
+    if (p == NULL || p->weaponPid < 0 || p->weaponHopeless || !isPartyMember(npc)) {
+        return NULL;
+    }
+    return rt_squad_pin_find(npc, p->weaponPid, NULL);
+}
+
+// The weapon in its right hand -- vanilla's NPC hand -- the way the AI's own draw does it (rt_ensure_weapon_drawn): in
+// a transaction of our own, because inven_wield's take-out is a registered animation that silently does nothing with
+// no transaction open; its own register_begin then fails, so it lands in ours and ends it (our register_end returns
+// -1, harmlessly). Free, like the AI's draw; the take-out is its price. False = not now (busy, down, no art).
+static bool rt_squad_wield(RtActor* a, Object* npc, Object* item, const char* why)
+{
+    if (anim_busy(npc) != 0 || critter_is_prone(npc) || !rt_squad_weapon_holdable(npc, item)) {
+        return false;
+    }
+    if (!rt_register_begin(ANIMATION_REQUEST_RESERVED, "squad-wield")) {
+        return false;
+    }
+    Object* was = inven_right_hand(npc);
+    int wasPid = was != NULL ? was->pid : -1;
+    inven_wield(npc, item, 1);
+    register_end();
+    // Not latched: the pose is settled once the take-out has played (the weapon step, rt_ensure_weapon_drawn) -- and a
+    // latch left on the old hand would read as "hand-changed" next frame.
+    a->weapon_checked = false;
+    a->checked_hand = NULL;
+    a->plan_valid = false;
+    trace_event(TRACE_FLOW, "squad-weapon", "take id=%d pid=%d wpn=%d was=%d why=%s state=%d fight=%d t=%.2f", npc->id,
+        npc->pid, item->pid, wasPid, why, a->state, rt_engaged ? 1 : 0, rt_clock);
+    return true;
+}
+
+// WEAPON, every beat: the weapon he gave it goes in its hand at its next free beat, in a fight or out of one -- out of
+// one it lands when the walk it is on ends, as a walk is never cut for it -- and then it is latched, so the AI keeps to
+// it (rt_ensure_weapon_drawn draws the pin too). With none of it it can fire, or none carried, the AI chooses again and
+// it says so once ("Out of ammo."); a weapon its body cannot hold just now (a crippled arm) or one hopeless in this
+// fight lapses quietly. Rounds again, or the fight over, and it takes it back. True = this beat was the take-out.
+static bool rt_squad_weapon_step(RtActor* a, Object* npc)
+{
+    if (rt_squad_pref_count == 0) {
+        return false;
+    }
+    RtSquadPref* p = rt_squad_pref_find(npc->id);
+    if (p == NULL || p->weaponPid < 0 || !a->friendly || !isPartyMember(npc)) {
+        return false;
+    }
+    int why = RT_SQUAD_PIN_OK;
+    Object* pin = p->weaponHopeless ? NULL : rt_squad_pin_find(npc, p->weaponPid, &why);
+    if (pin == NULL) {
+        if (!p->weaponLapsed) {
+            static const char* const whys[] = { "ok", "dry", "gone", "art" };
+            p->weaponLapsed = true;
+            trace_event(TRACE_FLOW, "squad-weapon", "lapse id=%d pid=%d wpn=%d why=%s hand=%d t=%.2f", npc->id, npc->pid,
+                p->weaponPid, p->weaponHopeless ? "hopeless" : whys[why],
+                inven_right_hand(npc) != NULL ? inven_right_hand(npc)->pid : -1, rt_clock);
+            if (!p->weaponHopeless && (why == RT_SQUAD_PIN_DRY || why == RT_SQUAD_PIN_GONE)) {
+                rt_squad_say(npc, "Out of ammo.");
+            }
+            a->weapon_checked = false; // the AI's own choice at its next draw
+            a->plan_valid = false;
+        }
+        return false;
+    }
+    if (p->weaponLapsed) {
+        p->weaponLapsed = false;
+        trace_event(TRACE_FLOW, "squad-weapon", "resume id=%d pid=%d wpn=%d t=%.2f", npc->id, npc->pid, p->weaponPid,
+            rt_clock);
+    }
+    if (inven_right_hand(npc) == pin) {
+        if (!a->weapon_checked || a->checked_hand != pin) {
+            a->weapon_checked = rt_sync_weapon_fid(npc);
+            a->checked_hand = pin;
+            if (a->weapon_checked) {
+                trace_event(TRACE_FLOW, "squad-weapon", "keep id=%d pid=%d wpn=%d state=%d t=%.2f", npc->id, npc->pid,
+                    pin->pid, a->state, rt_clock);
+            }
+        }
+        return false;
+    }
+    if (combat_rt_in_heavy_reaction(npc)) {
+        return false;
+    }
+    return rt_squad_wield(a, npc, pin, "pin");
+}
+
+static bool rt_squad_pin_hopeless(RtActor* a, Object* npc)
+{
+    if (rt_squad_pref_count == 0 || !a->friendly || !isPartyMember(npc)) {
+        return false;
+    }
+    RtSquadPref* p = rt_squad_pref_find(npc->id);
+    Object* hand = inven_right_hand(npc);
+    if (p == NULL || p->weaponPid < 0 || p->weaponHopeless || hand == NULL || hand->pid != p->weaponPid) {
+        return false;
+    }
+    p->weaponHopeless = true;
+    a->weapon_checked = false;
+    a->plan_valid = false;
+    if (a->state == RT_ATTACK) {
+        a->state = RT_CHASE; // CHASE draws the AI's choice before anything else (rt_ensure_weapon_drawn)
+    }
+    trace_event(TRACE_FLOW, "squad-weapon", "hopeless id=%d pid=%d wpn=%d tgt=%d t=%.2f", npc->id, npc->pid, hand->pid,
+        a->target != NULL ? a->target->id : -1, rt_clock);
+    return true;
+}
+
+// The fight is over: a pick that was hopeless in it is his pick again.
+static void rt_squad_fight_over()
+{
+    for (int i = 0; i < rt_squad_pref_count; i++) {
+        rt_squad_prefs[i].weaponHopeless = false;
+    }
+}
+
+// --- HOLD FIRE ---
+
+// A fight it is in is dropped -- CHASE / ATTACK to IDLE, its target, its plan and its tactics gone, the fight's walk cut
+// (never a flight's) -- before anything else in rt_update_actor can keep it on: the hand-off to the next danger, its
+// focus, the stop rule. An NPC-vs-NPC attack() its own script orders (combat_rt_notify_attack) lands here too.
+static void rt_squad_fire_drop(RtActor* a, Object* npc)
+{
+    trace_event(TRACE_FLOW, "squad-fire", "drop id=%d pid=%d tgt=%d tgtPid=%d state=%d t=%.2f", npc->id, npc->pid,
+        a->target != NULL ? a->target->id : 0, a->target != NULL ? a->target->pid : -1, a->state, rt_clock);
+    a->state = RT_IDLE;
+    a->target = NULL;
+    a->wants_attack = false;
+    a->weapon_checked = false;
+    a->plan_valid = false;
+    a->no_path_since = -1.0f;
+    a->unperceived_since = -1.0f;
+    a->party_wait_since = -1.0f;
+    a->party_wait_tgt = NULL;
+    rt_party_drop_tactics(a, npc);
+    if (!a->fleeing) {
+        int anim = FID_ANIM_TYPE(npc->fid);
+        if (anim == ANIM_WALK || anim == ANIM_RUNNING) {
+            int cut = anim_end_moves(npc);
+            if (cut > 0) {
+                trace_event(TRACE_FLOW, "squad-walk-cut", "id=%d pid=%d sequences=%d why=hold-fire t=%.2f", npc->id,
+                    npc->pid, cut, rt_clock);
+            }
+        }
+    }
+}
+
+// The enemy an idle companion holding its fire would have taken -- the nearest one fighting his side that it sees --
+// traced once a target (the proof that hold fire refused it), looked at once every RT_SQUAD_FIRE_LOOK_SECONDS.
+static void rt_squad_fire_refuse_trace(RtActor* a, Object* npc)
+{
+    RtSquadOrder* o = rt_squad_order_get(npc);
+    if (o == NULL || rt_clock < o->fireCheckAt) {
+        return;
+    }
+    o->fireCheckAt = rt_clock + RT_SQUAD_FIRE_LOOK_SECONDS;
+    Object* would = rt_nearest_hostile(npc);
+    if (would == NULL || !is_within_perception(npc, would) || would == o->fireRefused) {
+        return;
+    }
+    o->fireRefused = would;
+    trace_event(TRACE_FLOW, "squad-fire", "refuse id=%d pid=%d tgt=%d tgtPid=%d dist=%d state=%d t=%.2f", npc->id,
+        npc->pid, would->id, would->pid, obj_dist(npc, would), a->state, rt_clock);
+}
+
+// scripts.cc, around a companion's heartbeat (critter_p_proc): a post or a HEAL ME must not be undone by its party
+// script's follow, which walks it back to the dude (animate_move_obj_to_tile) and clears its walk (reg_anim_func CLEAR)
+// whenever it is more than 3FD/2 tiles off. Every companion's follow asks vanilla's own switch first --
+// GVAR_PARTY_NO_FOLLOW, which scenes set -- so the heartbeat runs with that set (the rest of its critter_p_proc -- its
+// karma checks, leaving the party -- runs as ever). In a fight the post is Stay, and a fighter gets no heartbeat at all
+// (combat_rt_critter_fighting).
+bool combat_rt_party_follow_held(Object* critter)
+{
+    // SQUAD COMMAND is realtime's (MODS "Combat"): in Turn-based every companion follows as its script says.
+    if (!combat_rt_enabled() || critter == NULL || rt_squad_order_count == 0) {
+        return false;
+    }
+    RtSquadOrder* o = rt_squad_order_find(critter);
+    if (o == NULL || (o->postTile < 0 && !o->healing) || !isPartyMember(critter)) {
+        return false;
+    }
+    if (!o->followHeldLogged) {
+        o->followHeldLogged = true;
+        // post= after heal=: the HEAL ME tests read the line up to heal= (squad-heal-script)
+        trace_event(TRACE_FLOW, "squad-follow-held", "id=%d pid=%d heal=%d post=%d fight=%d t=%.2f", critter->id,
+            critter->pid, o->healing ? 1 : 0, o->postTile, rt_engaged ? 1 : 0, rt_clock);
+    }
+    return true;
+}
+
 // --- THE INTENT, READ OFF THE STATE (2026-10-18, step one of the intent layer) --------------------
 //
 // A tactical step just taken (make room, back off, reload in cover, a clean line, a grenade jump, a
@@ -13635,7 +16452,11 @@ static void rt_intent_update(RtActor* a)
     } else if (a->state == RT_CHASE) {
         // Holding means standing: a body that walks is approaching, whatever flag another branch
         // left set (self-played/his trace: "held (wait-for-squad) 9.1 s" while it closed from 28 to 9).
-        if (a->squad_hold_start >= 0.0f && !busy) {
+        if (a->party_wait_since >= 0.0f && !busy) {
+            // A companion its Distance keeps off its target (SQUAD ORDERS, rt_party_chase_holds).
+            intent = RT_INTENT_HOLD;
+            why = a->party_dist == RT_DIST_STAY ? "hold-order" : "follow-order";
+        } else if (a->squad_hold_start >= 0.0f && !busy) {
             intent = RT_INTENT_HOLD;
             why = "wait-for-squad";
         } else if (a->ow_tile >= 0 && a->ow_in_at >= 0.0f && !busy) {
@@ -14023,6 +16844,16 @@ static void rt_update_actor(RtActor* a, float dt)
         return;
     }
 
+    // A companion's COMBAT CONTROL Distance, which the fight below keeps to (SQUAD ORDERS).
+    rt_party_refresh_dist(a, npc);
+
+    // HOLD FIRE (SQUAD COMMAND): a companion told to hold its fire is in no fight -- dropped here, before the hand-off,
+    // the leash or the stop rule below could keep it in one (rt_squad_fire_drop). It still flees and heals (below).
+    bool holdsFire = a->friendly && rt_squad_holds_fire(npc);
+    if (holdsFire && a->state != RT_IDLE) {
+        rt_squad_fire_drop(a, npc);
+    }
+
     // Leash / de-aggro: a chasing critter gives up and returns to IDLE once its target is dead,
     // has slipped past the (very wide) outer bound, or -- the rule that actually does the work --
     // it can no longer PERCEIVE anything to fight. Without this it chases forever, combat never
@@ -14041,7 +16872,20 @@ static void rt_update_actor(RtActor* a, float dt)
         // The next one on vanilla's list first (rt_next_danger_source): a target that died hands
         // the fight on rather than ending it.
         if (targetGone) {
-            Object* next = rt_next_danger_source(npc);
+            // ...the squad's focus before anyone (SQUAD ORDERS) -- and a companion takes only one its Distance lets
+            // it fight (rt_party_target_allowed): a held one hands the fight on to nobody it cannot hit from its tile.
+            Object* next = NULL;
+            if (rt_focus_wanted(a, npc)) {
+                next = rt_focus_of(a);
+                trace_event(TRACE_FLOW, "squad-focus", "take id=%d pid=%d tgt=%d tgtPid=%d was=%d dist=%d why=next t=%.2f",
+                    npc->id, npc->pid, next->id, next->pid, a->target != NULL ? a->target->id : -1, obj_dist(npc, next),
+                    rt_clock);
+            } else {
+                next = rt_next_danger_source(npc);
+                if (next != NULL && a->friendly && !rt_party_target_allowed(a, npc, next)) {
+                    next = NULL;
+                }
+            }
             if (next != NULL) {
                 trace_event(TRACE_FLOW, "retarget", "id=%d pid=%d was=%d now=%d nowPid=%d dist=%d t=%.2f",
                     npc->id, npc->pid, a->target != NULL ? a->target->id : -1, next->id, next->pid,
@@ -14154,7 +16998,12 @@ static void rt_update_actor(RtActor* a, float dt)
             bool spent = a->target_unseen && !holding
                 && (a->last_seen_tile < 0 || npc->tile == a->last_seen_tile);
 
-            if (!holding && (spent || rt_wants_to_stop(npc, a->target, walls))) {
+            // SQUAD ORDERS: a companion sent at the squad's focus does not lose it by losing sight of it -- the order
+            // said where it is (rt_focus_wanted asks for a way to it, not for sight). Its death, its leaving the floor
+            // or no way to it (the unreachable give-up below) end that chase.
+            bool onOrder = a->friendly && rt_focus_is_for(a, a->target);
+
+            if (!holding && !onOrder && (spent || rt_wants_to_stop(npc, a->target, walls))) {
                 if (a->unperceived_since < 0.0f) {
                     a->unperceived_since = rt_clock;
                 }
@@ -14241,7 +17090,8 @@ static void rt_update_actor(RtActor* a, float dt)
     // scraping the reserve. That is the whole point of the switch away from the standing bonus
     // -- see rt_proximity_regen_mult. An idle critter has no target, gets the neutral 1.0.
     int npcAnimType = FID_ANIM_TYPE(npc->fid);
-    bool npcInFight = a->state != RT_IDLE;
+    // (A companion holding its fire flees while IDLE -- SQUAD COMMAND -- and its legs are billed as any flight's.)
+    bool npcInFight = a->state != RT_IDLE || a->fleeing;
     int npcEnemyDist = (npcInFight && rt_is_combatant(a->target)) ? obj_dist(npc, a->target) : -1;
     bool npcMoving = npcAnimType == ANIM_WALK || npcAnimType == ANIM_RUNNING;
 
@@ -14556,9 +17406,13 @@ static void rt_update_actor(RtActor* a, float dt)
         return;
     }
 
+    // HOLD FIRE (SQUAD COMMAND): "still flees, heals" -- but one holding its fire is always IDLE (rt_squad_fire_drop),
+    // and flight and the medic are a fighter's beats. While a fight is on, it gets both as a fighter would.
+    bool fightBeats = a->state != RT_IDLE || (holdsFire && rt_engaged);
+
     // FLEEING (rt_flee_step): FLEEING, hurt_too_much or below min_hp runs, and does nothing else.
     // Out of the fight it is not fleeing -- and not billed like the dude -- any more.
-    if (a->state != RT_IDLE) {
+    if (fightBeats) {
         if (rt_flee_step(a, npc)) {
             return;
         }
@@ -14567,15 +17421,31 @@ static void rt_update_actor(RtActor* a, float dt)
         a->flee_blocked = false;
     }
 
+    // SQUAD COMMAND: HEAL ME before anything else it would do -- he asked, and the walk to him is no fight
+    // (rt_squad_heal_step) -- then the weapon he gave it, taken out at its next free beat (rt_squad_weapon_step).
+    if (rt_squad_heal_step(a, npc)) {
+        return;
+    }
+    if (rt_squad_weapon_step(a, npc)) {
+        return;
+    }
+
     // HEAL BEFORE FIGHTING, which is where vanilla puts it too: ai_check_drugs runs inside combat_ai,
     // before the target/attack decision. Sits OUTSIDE the state switch on purpose -- a critter
     // bleeding out mid-CHASE should stop and patch itself, not have to reach weapon range first.
     // Returning here consumes the beat, exactly like the reload branch inside RT_ATTACK: the
     // animation it just registered will hold anim_busy next frame anyway.
-    if (a->state != RT_IDLE && rt_try_medic(a, npc)) {
+    if (fightBeats && rt_try_medic(a, npc)) {
         rt_intent_hint(a, RT_INTENT_HEAL, "medic", 3.0f);
         return;
     }
+#if FALLOUT_RT_GAME == 2
+    // Chems after the heal, on a turn of its own (rt_try_chems) -- ai_check_drugs' order.
+    if (fightBeats && rt_try_chems(a, npc)) {
+        rt_intent_hint(a, RT_INTENT_HEAL, "chem", 3.0f);
+        return;
+    }
+#endif
 
     // A chaser that went into its breather mid-step wipes its forehead now that the body is free --
     // still winded, or not at all (rt_wipe_forehead). 0 = not this frame; anything else settles it.
@@ -14586,6 +17456,17 @@ static void rt_update_actor(RtActor* a, float dt)
         if (anim_busy(npc) != 0) {
             return;
         }
+    }
+
+    // GO (SQUAD COMMAND): off its post it walks there (rt_squad_post_step); on it, everything below runs as Stay.
+    if (rt_squad_post_step(a, npc)) {
+        return;
+    }
+
+    // FOLLOW (Stay close): out past the leash and its slack it walks back toward the dude, whatever it was fighting
+    // (rt_party_leash) -- vanilla walks it back before it attacks.
+    if (rt_party_leash(a, npc)) {
+        return;
     }
 
     switch (a->state) {
@@ -14628,6 +17509,11 @@ static void rt_update_actor(RtActor* a, float dt)
         // re-acquiring the target it just proved it cannot path to (see RT_UNREACHABLE_RETRY_-
         // SECONDS -- one such critter held the whole session in combat). It releases as soon as
         // the actor is standing somewhere else, so anything that can actually move retries at once.
+        //
+        // SQUAD ORDERS: a companion on FOLLOW (Stay close) is latched off the target it could not reach, never off the
+        // dude -- it still follows him below (`latched` keeps only the engage out). Frozen on that tile for 30 s it
+        // would let him walk away, the one thing FOLLOW must not do.
+        bool latched = false;
         if (a->unreachable_until > rt_clock && npc->tile == a->unreachable_tile) {
             // ...UNLESS IT CAN SHOOT FROM WHERE IT STANDS. The latch exists to stop a rooted critter
             // re-running a doomed CHASE every frame; it was never meant to stop one that has you in
@@ -14637,6 +17523,12 @@ static void rt_update_actor(RtActor* a, float dt)
             int nearMode = a->hostile ? rt_hit_mode(npc) : 0;
             Object* near = a->hostile ? rt_nearest_seen_player_side(npc, item_w_range(npc, nearMode)) : NULL;
             bool canShootNow = near != NULL && !rt_shot_blocked(npc, near, nearMode);
+            // ...a companion the same (review 2026-11-11): latched off a target it could not reach, one with a foe it
+            // sees and can hit from its tile (its gun counted while still holstered) neither fought nor followed.
+            if (!canShootNow && a->friendly) {
+                Object* foe = rt_nearest_hostile(npc);
+                canShootNow = foe != NULL && is_within_perception(npc, foe) && rt_party_can_hit_from_here(npc, foe, -1);
+            }
             // A defender that stood down from a standoff (rt_defend_holds) also wakes when you come
             // close or hurt it -- the two things that would have ended its hold.
             if (!canShootNow && rt_tactical_ai && rt_is_defensive(a, npc)
@@ -14644,10 +17536,13 @@ static void rt_update_actor(RtActor* a, float dt)
                     || (a->hostile && rt_nearest_seen_player_side(npc, RT_DEFEND_RADIUS) != NULL))) {
                 canShootNow = true;
             }
-            if (!canShootNow) {
+            if (canShootNow) {
+                a->unreachable_until = 0.0f; // it is back in the fight; the latch has done its job
+            } else if (a->friendly && a->party_dist == RT_DIST_STAY_CLOSE) {
+                latched = true;
+            } else {
                 break;
             }
-            a->unreachable_until = 0.0f; // it is back in the fight; the latch has done its job
         }
 
         // A GUARD WITNESSING AN ATTACK ON ITS OWN -- the door a neutral critter never had, and
@@ -14808,14 +17703,33 @@ static void rt_update_actor(RtActor* a, float dt)
             // does: no re-engaging and no following until the fight ends and the bookends in
             // combat_rt_update clear the flag. Following would walk it straight back into the
             // fight it just fled, round and round.
+            //
+            // SQUAD ORDERS: the squad's focus first, and under HOLD or FOLLOW only an enemy its Distance lets it fight
+            // (rt_party_pick); otherwise the nearest enemy it sees, as always. `latched`: FOLLOW off a target it could
+            // not reach -- no engage, only the follow below.
             bool ranAway = (npc->data.critter.combat.maneuver & CRITTER_MANEUVER_DISENGAGING) != 0;
-            Object* enemy = ranAway ? NULL : rt_nearest_hostile(npc);
-            if (enemy != NULL && is_within_perception(npc, enemy)) {
+            // HOLD FIRE (SQUAD COMMAND): it takes nobody -- and the follow and the turn toward what comes below still
+            // run. (Without this the pick set CHASE, the drop at the top took it back next frame, and the fight
+            // started and ended every other frame, the map scripts with it.)
+            if (holdsFire && !ranAway && rt_engaged) {
+                rt_squad_fire_refuse_trace(a, npc);
+            }
+            Object* enemy = (ranAway || latched || holdsFire) ? NULL : rt_party_pick(a, npc);
+            if (enemy != NULL) {
+                if (enemy == rt_focus_of(a)) {
+                    trace_event(TRACE_FLOW, "squad-focus", "take id=%d pid=%d tgt=%d tgtPid=%d was=0 dist=%d why=idle t=%.2f",
+                        npc->id, npc->pid, enemy->id, enemy->pid, obj_dist(npc, enemy), rt_clock);
+                }
                 a->target = enemy;
                 a->state = RT_CHASE;
                 a->unperceived_since = -1.0f;
+                a->party_wait_since = -1.0f;
+            } else if (!ranAway && rt_engaged && rt_is_combatant(obj_dude) && isPartyMember(npc)
+                && rt_party_follow_tiles(a->party_dist) < 0) {
+                // HOLD (Stay) never follows -- vanilla's 50000 tiles. It turns toward what comes instead.
+                rt_party_hold_look(a, npc);
             } else if (!ranAway && rt_engaged && rt_is_combatant(obj_dude)
-                && obj_dist(npc, obj_dude) > RT_FOLLOW_TILES) {
+                && obj_dist(npc, obj_dude) > rt_party_follow_tiles(a->party_dist)) {
                 // ⚠️ A FOLLOWER IN A FIGHT MUST NEVER JUST STAND THERE -- and before this it did:
                 // "dogmeat jen čumí a nepříjde na pomoc, když je daleko". TWO THINGS LOCKED TOGETHER.
                 // The branch above only engages what the follower PERCEIVES, and is_within_perception
@@ -14836,40 +17750,11 @@ static void rt_update_actor(RtActor* a, float dt)
                 //
                 // Out of combat this branch is dead (rt_engaged), so the vanilla follow script keeps
                 // its job and the two can never both be steering the same critter.
-                int dist = obj_dist(npc, obj_dude);
-
-                // anim.cc bills the mover's ENGINE combat.ap per tile while the combat bit is set and
-                // truncates the walk at 0. That field is not combat_rt's pool (movement never spends
-                // the pool), so it is topped up here for the same reason the chase mover tops it up.
-                npc->data.critter.combat.ap = stat_level(npc, STAT_MAXIMUM_ACTION_POINTS);
-
-                // Same two-way move the chase uses: a straight step is cheap and smooth, but it
-                // cannot route around a building, so hand a blocked step to the pathfinder instead.
-                // The result is deliberately NOT fed to rt_note_path_result -- that arms the
-                // unreachable latch, which exists to stop an actor re-acquiring a TARGET it cannot
-                // path to, and a follower must keep trying to reach its leader.
-                int stepRot = tile_dir(npc->tile, obj_dude->tile);
-                int stepDest = tile_num_in_direction(npc->tile, stepRot, 1);
-                Object* blocker = stepDest != obj_dude->tile
-                    ? obj_blocking_at(npc, stepDest, npc->elevation)
-                    : NULL;
-
-                if (a->diag_dist != dist) {
-                    a->diag_dist = dist;
-                    trace_event(TRACE_FLOW, "follow-step",
-                        "id=%d pid=%d dist=%d blk=%d t=%.2f",
-                        npc->id, npc->pid, dist, blocker != NULL ? blocker->pid : -1, rt_clock);
-                }
-
-                if (blocker != NULL) {
-                    // Ask the pathfinder at most once a second while it keeps saying no -- see
-                    // RtActor::follow_retry_at. A success clears nothing because nothing waits.
-                    if (rt_clock >= a->follow_retry_at && !rt_advance_to_target(npc, obj_dude)) {
-                        a->follow_retry_at = rt_clock + 1.0f;
-                    }
-                } else {
-                    rt_step_toward(npc, obj_dude);
-                }
+                //
+                // SQUAD ORDERS: how far behind it may fall is vanilla's, by its Distance (rt_party_follow_tiles):
+                // Stay close 5, Charge / Snipe / On your own 7; RT_FOLLOW_TILES without one. The move itself is
+                // rt_party_step_to_dude, which FOLLOW's way back shares.
+                rt_party_step_to_dude(a, npc, rt_party_follow_tiles(a->party_dist), "party", &a->diag_dist);
             }
         } else if (rt_is_combatant(a->engine_target)) {
             // Scripted NPC-vs-NPC fight (e.g. Gizmo's assassin sent at Killian): engage the
@@ -14895,10 +17780,16 @@ static void rt_update_actor(RtActor* a, float dt)
         // finishes, so the NPC visibly draws, then advances.
         rt_ensure_weapon_drawn(a);
 
-        // A much nearer foe than the one it is after (rt_retarget_nearer), looked for once a second.
+        // SQUAD ORDERS: the squad's focus before whoever it was after (rt_focus_take).
+        rt_focus_take(a, npc, "chase");
+
+        // A much nearer foe than the one it is after (rt_retarget_nearer), looked for once a second -- never off the
+        // focus: the order outranks a nearer foe.
         if (rt_tactical_ai && rt_clock >= a->retarget_check_at) {
             a->retarget_check_at = rt_clock + 1.0f;
-            rt_retarget_nearer(a, npc);
+            if (!rt_focus_is_for(a, a->target)) {
+                rt_retarget_nearer(a, npc);
+            }
         }
 
         // An empty gun is reloaded on the way, out of its target's sight (rt_reload_on_the_way).
@@ -14930,7 +17821,18 @@ static void rt_update_actor(RtActor* a, float dt)
             if (!rt_can_walk(npc)) {
                 engage = range;
             }
+            // SQUAD ORDERS -- CHARGE: vanilla's _cai_perform_distance_prefs walks a charging companion up to its target
+            // with every point (_ai_move_closer, guns too) before it attacks, so it fights from the tile beside it. One
+            // that cannot walk fires from where it is, as above.
+            // (Not while its way in is shut: rt_party_charge_stuck.)
+            bool charging = a->party_dist == RT_DIST_CHARGE && rt_can_walk(npc) && rt_clock >= a->party_charge_stuck_until;
+            if (charging) {
+                engage = 1;
+            }
             bool inRange = obj_dist(npc, a->target) <= engage;
+            // ...and HOLD, FOLLOW and CHARGE leave out the tactics that hold back or go round: a held companion takes
+            // no step, a following one goes nowhere past its leash, a charging one goes straight in.
+            bool squadRule = charging || a->party_dist == RT_DIST_STAY || a->party_dist == RT_DIST_STAY_CLOSE;
 
             // TEMP DIAG -- "the guard never shot at me" / hostiles sitting in CHASE forever.
             // The state trace shows an actor stuck in CHASE but not WHY it fails to qualify for
@@ -14983,7 +17885,11 @@ static void rt_update_actor(RtActor* a, float dt)
                 a->prebreath_since = -1.0f;
                 a->firepos_tile = -1;
                 a->choke_since = -1.0f;
-            } else if (rt_tactical_ai && rt_exposed_step(a, npc, mode, range)) {
+                a->party_wait_since = -1.0f; // a companion that can strike is not waiting on its Distance
+            } else if (rt_party_chase_holds(a, npc, closeForHit)) {
+                // HOLD stands; FOLLOW does not go after a target out past its leash (and walks back if it is out
+                // there itself); either lets the target go after a while (rt_party_chase_holds).
+            } else if (!squadRule && rt_tactical_ai && rt_exposed_step(a, npc, mode, range)) {
                 // In its target's sights without a shot of its own: a step to a line, or out of sight
                 // (rt_exposed_step). Moving is not failing to route.
                 rt_intent_hint(a, RT_INTENT_REPOSITION, "exposed", 1.5f);
@@ -15003,36 +17909,37 @@ static void rt_update_actor(RtActor* a, float dt)
                 // An in-flight walk segment is left alone rather than force-cleared: it finishes
                 // its current tile and then nothing new is issued, so the stop reads as slowing to
                 // a halt instead of snapping mid-stride.
-            } else if (rt_tactical_ai && rt_prebreathe_holds(a, npc, mode)) {
+            } else if (!squadRule && rt_tactical_ai && rt_prebreathe_holds(a, npc, mode)) {
                 // Topping up out of sight before going round (rt_prebreathe_holds).
                 a->no_path_since = -1.0f;
                 a->hold_beat_at = rt_clock;
-            } else if (inRange && !closeForHit && rt_tactical_ai && rt_peek_holds(a, npc, mode, range)) {
+            } else if (!squadRule && inRange && !closeForHit && rt_tactical_ai && rt_peek_holds(a, npc, mode, range)) {
                 // Lean out of cover for one shot, or wait in it for the next (rt_peek_holds).
                 a->no_path_since = -1.0f;
                 a->hold_beat_at = rt_clock;
-            } else if (inRange && !closeForHit && rt_tactical_ai && a->target_seen && rt_firing_position(a, npc, mode, range)) {
+            } else if (!squadRule && inRange && !closeForHit && rt_tactical_ai && a->target_seen
+                && rt_firing_position(a, npc, mode, range)) {
                 // To a tile it can shoot from at range, instead of up to him round the corner. Only for a target
                 // it saw at the last check: the spot is picked against his CURRENT tile (review 2026-10-29).
                 a->no_path_since = -1.0f;
                 a->hold_beat_at = rt_clock;
                 rt_intent_hint(a, RT_INTENT_REPOSITION, "firing-position", 1.5f);
-            } else if (inRange && !closeForHit && rt_tactical_ai && rt_choke_waits(a, npc, mode)) {
+            } else if (!squadRule && inRange && !closeForHit && rt_tactical_ai && rt_choke_waits(a, npc, mode)) {
                 // A teammate is already at him, right in front: wait behind it (rt_choke_waits).
                 a->no_path_since = -1.0f;
                 a->hold_beat_at = rt_clock;
-            } else if (inRange && !closeForHit && rt_tactical_ai && rt_overwatch_holds(a, npc, range)) {
+            } else if (!squadRule && inRange && !closeForHit && rt_tactical_ai && rt_overwatch_holds(a, npc, range)) {
                 // On its way to its post, or at it covering the door (rt_overwatch_holds). Holding is
                 // not failing to route.
                 a->no_path_since = -1.0f;
                 a->hold_beat_at = rt_clock;
-            } else if (inRange && !closeForHit && rt_tactical_ai && rt_corner_holds(a, npc)) {
+            } else if (!squadRule && inRange && !closeForHit && rt_tactical_ai && rt_corner_holds(a, npc)) {
                 // Gathering at the corner before going round it (rt_corner_holds). Holding is not
                 // failing to route.
                 a->no_path_since = -1.0f;
                 a->hold_beat_at = rt_clock;
                 rt_intent_hint(a, RT_INTENT_HOLD, "gather-corner", 0.5f);
-            } else if (!inRange && range <= 2 && rt_tactical_ai
+            } else if (!squadRule && !inRange && range <= 2 && rt_tactical_ai
                 && combat_is_shot_blocked(a->target, a->target->tile, npc->tile, npc, NULL)
                 && rt_overwatch_holds(a, npc, range)) {
                 // A melee fighter coming unseen waits beside the door instead (rt_overwatch_holds).
@@ -15085,7 +17992,7 @@ static void rt_update_actor(RtActor* a, float dt)
                 } else {
                     a->no_path_since = -1.0f;
                 }
-            } else if (rt_tactical_ai && (rt_defend_holds(a, npc) || rt_squad_holds(a, npc))) {
+            } else if (!squadRule && rt_tactical_ai && (rt_defend_holds(a, npc) || rt_squad_holds(a, npc))) {
                 // Holding: a defender out of reach keeps its ground, a chaser ahead waits for its squad
                 // (group tactics above). Holding is not failing to route.
                 a->no_path_since = -1.0f;
@@ -15093,7 +18000,7 @@ static void rt_update_actor(RtActor* a, float dt)
             } else if (rt_clock < a->room_yield_until) {
                 // It just stepped back to let a fresher ally in (rt_room_make). Walking now would
                 // take it straight back onto the spot it gave up, before the ally gets there.
-            } else if (rt_flank_step(a, npc, range)) {
+            } else if (!squadRule && rt_flank_step(a, npc, range)) {
                 rt_intent_hint(a, RT_INTENT_REPOSITION, "flank", 2.0f);
                 a->no_path_since = -1.0f;
             } else {
@@ -15101,6 +18008,11 @@ static void rt_update_actor(RtActor* a, float dt)
                 if (rt_lost_sight_leg(a, npc)) {
                     a->no_path_since = -1.0f;
                     break;
+                }
+
+                // CHARGE: one line as it goes in (the trace a test reads; the leg below is the plain chase's).
+                if (charging) {
+                    rt_party_note_charge(a, npc, range);
                 }
 
                 // While the in-combat bit is set, anim.cc deducts the mover's engine
@@ -15183,11 +18095,17 @@ static void rt_update_actor(RtActor* a, float dt)
                     // round (rt_room_wait). Holding is not failing to route.
                     if (blocker != NULL && FID_TYPE(blocker->fid) == OBJ_TYPE_CRITTER && rt_room_wait(a, npc, blocker, engage)) {
                         a->no_path_since = -1.0f;
+                        if (charging) {
+                            rt_party_charge_stuck(a, npc, "crowd"); // a charging one shoots from here meanwhile
+                        }
                         break;
                     }
                     // A body plugs the only way (see below): hold until the retry.
                     if (a->route_plugged && rt_clock < a->follow_retry_at) {
                         a->no_path_since = -1.0f;
+                        if (charging) {
+                            rt_party_charge_stuck(a, npc, "plugged");
+                        }
                         break;
                     }
                     rt_note_chase_move(a, npc, 3, blocker != NULL ? blocker->pid : -1, stepDest);
@@ -15209,9 +18127,15 @@ static void rt_update_actor(RtActor* a, float dt)
                         a->route_plugged = true;
                         a->follow_retry_at = rt_clock + RT_ROUTE_PLUGGED_RETRY_SECONDS;
                         a->no_path_since = -1.0f;
+                        if (charging) {
+                            rt_party_charge_stuck(a, npc, "plugged");
+                        }
                     } else {
                         a->route_plugged = false;
                         rt_note_path_result(a, routed);
+                        if (charging && !routed) {
+                            rt_party_charge_stuck(a, npc, "no-route");
+                        }
                     }
                     // Round a wall or scenery (not a body): follow the route through.
                     if (routed && (blocker == NULL || FID_TYPE(blocker->fid) != OBJ_TYPE_CRITTER)) {
@@ -15234,8 +18158,19 @@ static void rt_update_actor(RtActor* a, float dt)
             break;
         }
 
+        // SQUAD ORDERS: the squad's focus before the one it is shooting; CHASE sorts out the reach and the line to it.
+        if (rt_focus_take(a, npc, "attack")) {
+            a->state = RT_CHASE;
+            break;
+        }
+        // HOLD takes no step and FOLLOW none out of its leash: the repositioners below stay out (they reload where
+        // they stand, too). CHARGE fights from the tile beside its target, as it closed in to (vanilla closes in
+        // every turn), so a target that steps off sends it back to CHASE.
+        bool squadStill = a->party_dist == RT_DIST_STAY || a->party_dist == RT_DIST_STAY_CLOSE;
+        bool squadCharge = a->party_dist == RT_DIST_CHARGE && rt_can_walk(npc) && rt_clock >= a->party_charge_stuck_until;
+
         // Leaned out for one shot: once it is gone, back behind the corner (rt_peek_back).
-        if (rt_peek_back(a, npc)) {
+        if (!squadStill && !squadCharge && rt_peek_back(a, npc)) {
             a->hold_beat_at = rt_clock; // back into cover: a hold (see the stop check)
             break;
         }
@@ -15249,7 +18184,7 @@ static void rt_update_actor(RtActor* a, float dt)
         }
 
         int hitMode = rt_hit_mode(npc);
-        if (obj_dist(npc, a->target) > item_w_range(npc, hitMode)) {
+        if (obj_dist(npc, a->target) > (squadCharge ? 1 : item_w_range(npc, hitMode))) {
             a->state = RT_CHASE;
             break;
         }
@@ -15273,7 +18208,9 @@ static void rt_update_actor(RtActor* a, float dt)
             Object* weapon = item_hit_with(npc, hitMode);
             // Cover first (rt_reload_cover), once per reload -- then the reload below, wherever it
             // stands. Only when there is ammo to load: a dry critter with nothing left swaps weapons.
-            if (rt_tactical_ai && !a->reload_cover_tried && weapon != NULL && rt_npc_has_ammo_for(npc, weapon)) {
+            // (Not under HOLD, FOLLOW or CHARGE: it reloads where it stands.)
+            if (rt_tactical_ai && !squadStill && !squadCharge && !a->reload_cover_tried && weapon != NULL
+                && rt_npc_has_ammo_for(npc, weapon)) {
                 a->reload_cover_tried = true;
                 if (rt_reload_cover(a, npc, hitMode)) {
                     rt_intent_hint(a, RT_INTENT_REPOSITION, "reload-cover", 3.0f);
@@ -15333,8 +18270,9 @@ static void rt_update_actor(RtActor* a, float dt)
         // the comment above always claimed it was.
         //
         // A CROWD MAKES ROOM first: a waiting teammate asked this fighter to move (rt_room_wait),
-        // and it does so only on a beat in which it could not strike anyway (rt_room_make).
-        if (rt_room_make(a, npc, hitMode)) {
+        // and it does so only on a beat in which it could not strike anyway (rt_room_make). Not a
+        // companion on HOLD or FOLLOW, whose Distance decides where it stands.
+        if (!squadStill && rt_room_make(a, npc, hitMode)) {
             rt_intent_hint(a, RT_INTENT_REPOSITION, "make-room", 2.0f);
             break;
         }
@@ -15379,13 +18317,21 @@ static void rt_update_actor(RtActor* a, float dt)
             }
         }
 
-        // A shooter the foe has walked up to steps back now and then (rt_back_off).
-        if (rt_tactical_ai && rt_back_off(a, npc, attackMode)) {
+        // SNIPE keeps its distance by vanilla's rule (rt_party_snipe_step), in place of the shooters' back-off.
+        if (rt_party_snipe_step(a, npc)) {
+            rt_intent_hint(a, RT_INTENT_REPOSITION, "snipe", 2.0f);
+            break;
+        }
+
+        // A shooter the foe has walked up to steps back now and then (rt_back_off). Not a companion on HOLD, FOLLOW,
+        // CHARGE or SNIPE: its Distance says where it stands.
+        if (rt_tactical_ai && !squadStill && !squadCharge && a->party_dist != RT_DIST_SNIPE
+            && rt_back_off(a, npc, attackMode)) {
             rt_intent_hint(a, RT_INTENT_REPOSITION, "back-off", 2.0f);
             break;
         }
 
-        if (rt_spread_step(a, npc, attackMode)) {
+        if (!squadStill && !squadCharge && rt_spread_step(a, npc, attackMode)) {
             rt_intent_hint(a, RT_INTENT_REPOSITION, "spread", 2.0f);
             break;
         }
@@ -15524,6 +18470,10 @@ static void rt_resolve_attacks(float dt)
 
         Object* npc = a->obj;
         if (!rt_is_combatant(npc) || anim_busy(npc) != 0 || !rt_is_combatant(a->attack_target)) {
+            continue;
+        }
+        // HOLD FIRE (SQUAD COMMAND): never, whatever recorded the intent -- the belt under rt_squad_fire_drop.
+        if (a->friendly && rt_squad_holds_fire(npc)) {
             continue;
         }
 
@@ -15684,6 +18634,27 @@ static void rt_abandon_encounter()
     rt_shooter_count = 0; // who shot at him on the map being left (rt_note_shot_at_dude)
     rt_offscreen_shooters_reset();
     rt_blast_rings_reset(); // tiles of the map being left; its view is redrawn whole anyway
+    fight_hud_reset();
+    // SQUAD ORDERS: the focus belongs to this map (a map change or a load ends it), the chevrons to its view.
+    // SQUAD COMMAND: and so do the posts, every companion's own focus and a HEAL ME on its way (the orders table); hold
+    // fire and the weapon picks are the session's (rt_reset_session_state), NO HEALING the dialogue's opt-out (kept
+    // too).
+    rt_focus_clear("map");
+    for (int i = 0; i < rt_squad_order_count; i++) {
+        rt_focus_own_clear(&rt_squad_orders[i], "map");
+        rt_squad_post_end(&rt_squad_orders[i], "map");
+        rt_squad_heal_end(&rt_squad_orders[i], "map");
+    }
+    rt_squad_order_count = 0;
+    rt_mark_count = 0;
+    memset(rt_marks, 0, sizeof(rt_marks));
+    rt_squad_reach_who = NULL;
+    rt_squad_reach_tile = -1;
+    rt_squad_last_speaker = NULL;
+    if (rt_squad_forget_fn != NULL) {
+        rt_squad_forget_fn(NULL); // the squad command mode's own pointers go with the map
+    }
+    rt_squad_slow_probe = NULL; // the slowdown's traced critter too
     rt_horde_reset(); // the Master's banked signals and phases (rt_horde_tick)
     rt_script_end_rt_gate = false; // keyed off an rt_clock that may restart
     rt_lock_target = NULL;
@@ -15715,6 +18686,23 @@ static void rt_abandon_encounter()
     rt_fm_facing = -1;
     rt_stick_dest = -1;
     rt_stick_last_sector = -1;
+    // The dodge belongs to the map being left (its tiles, its rt_clock): neither a slide nor a request nor its
+    // i-frames carry over. ⚠️ THIS IS WHERE A SLIDE ONTO AN EXIT GRID ENDS IN FALLOUT 1: an exit grid always loads
+    // the map, the same one too (map_check_state; Fallout 2 moves him to another floor of the same map without a
+    // load). The load's anim_stop ends the pose's sequence, prioritized or not, and map_place_dude_and_mouse stands
+    // him on his first frame. An ELEVATOR to another floor of the same map and a script's move_to load nothing: they
+    // end it in combat_rt_dude_teleported. (No reading of the dude here: at a game's end he may be gone already.)
+    if (rt_dodge_active) {
+        trace_event(TRACE_ACTION, "dodge-end", "n=%d why=map moved=%.2f t=%.2f", rt_dodge_serial, rt_dodge_done, rt_clock);
+    }
+    rt_dodge_req = false;
+    rt_dodge_active = false;
+    rt_dodge_stopped = false;
+    rt_dodge_t0 = -1000.0f;
+    rt_dodge_broken = false;
+    rt_perfect_slow = false;
+    rt_stick_moved_since = -1.0f;
+    rt_stick_rest_rot = -1;
 
     // The held attacker offsets point at objects the caller is about to free.
     rt_swing_keep_clear_all();
@@ -15751,6 +18739,16 @@ static void rt_reset_session_state()
     rt_cam_lean_y = 0.0f;
 
     rt_abandon_encounter();
+    // SQUAD COMMAND: hold fire and the weapon picks are the session's as well -- a load refills them from its RTSQ
+    // section after this (load-stale-globals.md: cleared first, then filled from the save being loaded) -- and a
+    // squad command mode a load or a new game interrupted holds the world still no longer.
+    rt_squad_pref_count = 0;
+    if (rt_squad_mode_open) {
+        trace_event(TRACE_FLOW, "squad-mode", "close why=reset t=%.2f", rt_clock);
+        rt_squad_mode_open = false;
+    }
+    rt_squad_slow_done = false; // ...and its slowdown: the world runs at full speed (rt_squad_slow_rate)
+    rt_squad_slow_probe = NULL;
 
     // A roll in flight is animating the PREVIOUS session's hit points; nothing ticks it once
     // combat_rt is torn down, so it would sit on a stale number over the new game's bar.
@@ -15837,6 +18835,7 @@ void combat_rt_init()
     config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_PROJECTILES_KEY, &projectiles);
     rt_projectiles = projectiles != 0;
     tile_set_overlay(rt_world_overlay);
+    fight_hud_init();
     rt_tracers_reset();
 
     // The ring where a blast will go off (MODS "Blast ring"). Default "Awareness": his call, 2026-11-08.
@@ -15861,6 +18860,11 @@ void combat_rt_init()
     config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "enemies_look_around", &lookAround);
     rt_look_around = lookAround != 0;
 
+    // RT reloads an empty magazine (MODS row; default on, his pick).
+    int rtReload = 1;
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "rt_reload_empty", &rtReload);
+    rt_rt_reload = rtReload != 0;
+
     // Script combat turns (MODS row; 1 = on = vanilla's per-turn script events). See rt_script_turn_tick.
     int scriptTurns = 1;
     config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "script_turns", &scriptTurns);
@@ -15870,6 +18874,20 @@ void combat_rt_init()
     int freeMove = 1;
     config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_FREE_MOVE_KEY, &freeMove);
     rt_free_move = freeMove != 0;
+
+    // The dodge, B + left stick (MODS "Dodge"). Default ON: his pick „postav úskok“ (F2, 2026-11-30), here on his
+    // „Yes, port it“ (2026-12-02).
+    int dodge = 1;
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_DODGE_KEY, &dodge);
+    rt_dodge_enabled = dodge != 0;
+
+    // MODS "Wild Wasteland" (death_rewind.cc). ON, his zapni v obou falloutech (2026-12-15).
+    int wildWasteland = 1;
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_WILD_WASTELAND_KEY, &wildWasteland);
+    death_rewind_set_enabled(wildWasteland != 0);
+    int wildWastelandDeaths = 0;
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_WILD_WASTELAND_DEATHS_KEY, &wildWastelandDeaths);
+    death_rewind_set_deaths(wildWastelandDeaths);
 
 
     // How hard AGILITY bends that cadence per critter (0 = the old flat rate for everyone).
@@ -16265,6 +19283,116 @@ void combat_rt_set_realtime_pending(int realtime)
     rt_realtime_pending = realtime != 0 ? 1 : 0;
 }
 
+// RT and R3 held right now must come up before they act in Turn-based: each press is one attack there.
+static void rt_tb_presses_rearm();
+
+// WHAT ONLY THE REALTIME HALF FINISHES: the fight's end itself (the map scripts' look at it, rt_map_update_on_exit,
+// runs the frame after), an attack in the air (the commit pass lands its blow) and a living body a
+// hit still holds -- a stagger, a fall, the lying, the getting up (rt_reaction_tick). A switch to Turn-based waits
+// for them: taken in that moment the blow never landed, the body lay there for good, and his dodge stayed refused
+// (windup / stagger / down) for as long as the mode stood. Each ends by itself within seconds; an entry past
+// RT_REACT_STUCK_SECONDS holds nothing up, and a critter knocked OUT is woken by its own queued event in either mode.
+static bool rt_realtime_unfinished()
+{
+    if (rt_map_update_on_exit || rt_inflight_count > 0) {
+        return true;
+    }
+    for (int i = 0; i < rt_reaction_count; i++) {
+        const RtReaction* r = &rt_reactions[i];
+        if (r->kind != RT_REACT_FLINCH && r->kind != RT_REACT_FALLING && r->kind != RT_REACT_PRONE
+            && r->kind != RT_REACT_STANDING) {
+            continue;
+        }
+        if (r->obj == NULL || critter_is_dead(r->obj) || rt_clock - r->tEnter >= RT_REACT_STUCK_SECONDS
+            || (r->obj != obj_dude && (r->obj->data.critter.combat.results & DAM_KNOCKED_OUT) != 0)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+// THE MODE SWITCHES AS SOON AS NO FIGHT IS ON (his "Ano, přidej" 2026-12-02, after "turn based se dá přepínat
+// tlačítkem na gamepadu?"). The pause menu's X and MODS "Combat" set the pending value and the cfg; the first world
+// frame without a fight hands the game to it -- at once out of a fight, the moment one ends otherwise (until then
+// only a load or a new game did, from combat_rt_reset, which still applies it too). Never in the middle of a fight:
+// neither scheduler can take over the other's fight half-way, so a press in one waits for its end.
+// Leaving Realtime, realtime's leftovers on the critters go, as a Turn-based load clears them (combat_load): a
+// whoHitMe, an ENGAGING or a damageLastTurn makes combatai_want_to_join say yes, and that critter would join the
+// first original fight on its floor and refuse every END COMBAT. Leaving Turn-based there is nothing to clear
+// (combat_over did). Either way the lock and the Turn-based lock list go (each mode picks its own), and the AP
+// strip is repainted by the mode now running.
+static void rt_combat_mode_switch_tick()
+{
+    bool want = rt_realtime_pending != 0;
+    if (want == rt_realtime || obj_dude == NULL) {
+        return;
+    }
+    if (isInCombat() || rt_engaged || dialog_active()) {
+        return;
+    }
+    if (!want && rt_realtime_unfinished()) {
+        return;
+    }
+
+    int cleared = 0;
+    if (!want) {
+        for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+            for (Object* obj = obj_find_first_at(elevation); obj != NULL; obj = obj_find_next_at()) {
+                if (PID_TYPE(obj->pid) != OBJ_TYPE_CRITTER) {
+                    continue;
+                }
+                if (obj->data.critter.combat.whoHitMe != NULL
+                    || (obj->data.critter.combat.maneuver & CRITTER_MANEUVER_ENGAGING) != 0
+                    || obj->data.critter.combat.damageLastTurn != 0) {
+                    cleared++;
+                }
+                obj->data.critter.combat.whoHitMe = NULL;
+                obj->data.critter.combat.maneuver &= ~CRITTER_MANEUVER_ENGAGING;
+                obj->data.critter.combat.damageLastTurn = 0;
+            }
+        }
+    }
+    rt_lock_target = NULL;
+    rt_lock_push_anchor = NULL;
+    rt_lock_preaim_target = NULL;
+    rt_player_intent_target = NULL;
+    rt_player_intent_ttl = 0.0f;
+    rt_tb_cand_count = 0;
+    rt_last_hud_ap = -1;
+
+    // HIS OWN LEFTOVERS, for the same reason. Out of breath (the pool run dry, rt_move_blocked) is a realtime fight's
+    // stop and only the realtime half lets it go, at the fight's end -- one ended from outside (END COMBAT, a map left)
+    // never got there: in Turn-based he could not walk a step, nor dodge ("winded"), until the next load (the Fallout 2
+    // fork, 2026-12-14). And the reaction table holds settled entries at most now; nothing would retire them.
+    if (rt_move_blocked || rt_run_blocked) {
+        rt_move_blocked = false;
+        rt_run_blocked = false;
+        trace_event(TRACE_ACTION, "move-unblocked", "ap=%d why=mode-switch t=%.2f", rt_player_ap, rt_clock);
+    }
+    rt_reaction_clear_all();
+
+    // WHAT THE OLD MODE LEFT ON SCREEN AND IN HIS HANDS (2026-12-14; the usual press of X is in a fight, so the switch
+    // comes the moment the last enemy falls, LT and RT still held). The crosshair and the outlines go before the mode
+    // flips: each mode takes down only its own (combat_outline_off), and the new one, finding a crosshair up, left it
+    // there for good, its hit % frozen. Realtime's end-turn box closes over the second after a fight, a second that
+    // never comes now: shut at once. And an RT held since the last shot is not a press in Turn-based -- with LT's lock
+    // on the nearest man left, it shot a bystander and opened a fight with him.
+    if (gmouse_3d_get_mode() == GAME_MOUSE_MODE_CROSSHAIR) {
+        gmouse_3d_set_mode(GAME_MOUSE_MODE_MOVE);
+    }
+    rt_lock_set_crosshair = false;
+    rt_aim_outlines_clear();
+    if (!want) {
+        intface_rt_combat_box_reset();
+        rt_tb_presses_rearm();
+    }
+
+    trace_event(TRACE_FLOW, "combat-switch", "to=%s cleared=%d", want ? "realtime" : "turn-based", cleared);
+    combat_rt_apply_combat_mode("switch");
+    display_print(want ? "Realtime combat." : "Turn-based combat.");
+}
+
 void combat_rt_tb_fight_begin()
 {
     if (!combat_rt_turn_based() || obj_dude == NULL) {
@@ -16279,6 +19407,7 @@ void combat_rt_tb_fight_begin()
     rt_fm_release();
     rt_stick_active = false;
     rt_stick_last_sector = -1;
+    rt_stick_moved_since = -1.0f; // (the clock stands for the whole fight: the dodge's facing memory would outlive it)
     rt_fm_rest_tile = -1;
 
     // A loot walk queued by A just before (rt_pending_loot): the main loop would take it the frame after
@@ -16313,6 +19442,14 @@ void combat_rt_tb_fight_begin()
         dude_stand(obj_dude, obj_dude->rotation, -1); // re-centres: combat_rt_dude_rest_offset is off in a fight
         stood = true;
     }
+
+    // ⚠️ ...OR IN THE MIDDLE OF A DODGE: out of a fight he dodges in this mode too, and here it ends (2026-12-14).
+    // combat_begin's anim_stop has ended its pose, but the slide would take him on after the fight from wherever he
+    // stands by then, and rt_clock does not move while a Turn-based fight is on, so the i-frames left over would last
+    // all of it (combat_rt_dodge_spares: no explosion of the fight would touch him). After the re-centring above: the
+    // trace says where he stands for the fight.
+    rt_dodge_cut("tb");
+    rt_fm_rest_tile = -1;
 
     trace_event(TRACE_COMBAT, "tb-begin-dude", "tile=%d from=%d,%d to=%d,%d stood=%d free=%d anim=%d wheel=%d",
         obj_dude->tile, fromX, fromY, obj_dude->x, obj_dude->y, stood ? 1 : 0, wasFree ? 1 : 0, anim,
@@ -16773,12 +19910,18 @@ bool combat_rt_request_throw(Object* target)
 // what a player sees coming. The self-played dodger reacts to it (autotest.cc).
 bool combat_rt_dude_targeted()
 {
+    return combat_rt_dude_attacker() != NULL;
+}
+
+// ...and who: the first such attacker (the self-played dodger waits out its raise -- autotest "quickstep").
+Object* combat_rt_dude_attacker()
+{
     for (int i = 0; i < rt_inflight_count; i++) {
         if (rt_inflight[i].defender == obj_dude && rt_inflight[i].attacker != obj_dude) {
-            return true;
+            return rt_inflight[i].attacker;
         }
     }
-    return false;
+    return NULL;
 }
 
 // One of the dude's own attacks is under way (registered, not yet committed) -- the self-played runs
@@ -16969,7 +20112,24 @@ void combat_rt_poll_gamepad()
     // picker (LT held) is up, the sticks drive the selection (right = pick) and the player should
     // not walk or lock-switch; halt any in-flight step and skip gameplay input (including the
     // right-stick lock cycling further below).
-    if (radial_wheel_is_open() || gamepad_ui_aim_body_active()) {
+    if (rt_pad_taken() || gamepad_ui_aim_body_active()) {
+        // ...except under the SQUAD COMMAND mode's slowdown (this is only reached before its hold): a free walk the
+        // stick had going when it opened coasts to the stop with the rest of the world -- the frame's dt is the slowed
+        // one, so he winds down at the world's rate and halts where it holds still. The stick is the mode's cursor
+        // now, not his legs, so the heading is the one he had (rt_fm_last_angle). A step walk's own segment slows on
+        // the animation clock and ends by itself. Out of AP he stops, as ever. (Its own weapon wheel included: the
+        // only wheel that opens over the mode, and it follows the mode's slowdown.)
+        if (rt_squad_mode_open) {
+            if (rt_free_move && rt_fm_active) {
+                if (rt_move_blocked && !rt_ap_empty_walks) {
+                    rt_fm_release();
+                } else {
+                    rt_fm_drive(rt_fm_last_angle, rt_fm_last_run && !rt_move_blocked, rt_frame_dt);
+                }
+            }
+            rt_stick_last_sector = -1;
+            return;
+        }
         rt_fm_release();
         rt_stick_stop();
         rt_stick_last_sector = -1;
@@ -17061,6 +20221,13 @@ void combat_rt_poll_gamepad()
     static bool rt_traced_stick_on = false;
 
     if (x * x + y * y > RT_GAMEPAD_DEADZONE * RT_GAMEPAD_DEADZONE) {
+        // The facing he had while the stick rested, taken the frame it leaves the rest -- before the walk
+        // below turns him -- for a dodge pressed a moment later (rt_dodge_start: a sidestep keeps it).
+        if (rt_stick_moved_since < 0.0f || rt_stick_moved_since > rt_clock) {
+            rt_stick_moved_since = rt_clock;
+            rt_stick_rest_rot = obj_dude->rotation;
+        }
+
         // Map the analog angle to the hex rotation whose on-screen walk
         // direction is nearest. Per off_tile (tile.cc), the actual screen walk
         // angles are E 0, NE 36.9, NW 143.1, W 180, SW 216.9, SE 323.1 deg --
@@ -17185,18 +20352,24 @@ void combat_rt_poll_gamepad()
 
         // SHOOT AND MOVE: a shot that has left the gun gives the body back to the stick at once
         // (rt_shot_tail_cut) -- only when the stick may actually move him, so 0 AP still stops him.
-        if (!rt_move_blocked || rt_ap_empty_walks) {
+        bool dodging = rt_dodge_owns_body();
+        if (!dodging && (!rt_move_blocked || rt_ap_empty_walks)) {
             rt_shot_tail_cut(obj_dude, "stick");
         }
 
         // Out of AP (walked/ran the pool dry): stop until it regenerates to the resume
         // threshold. Standing lets the pool climb back (see rt_move_blocked).
-        if (rt_free_move) {
+        if (dodging) {
+            // THE DODGE'S SLIDE OWNS THE BODY (rt_dodge_tick moves it): the stick that aimed it waits
+            // for it to end, then walks on from wherever it left him.
+        } else if (rt_free_move) {
             // The body leaves the grid. Out of AP it stops (or walks, under ap_empty_walks) for
             // exactly the same reasons the step mover does -- the AP model is not what changed.
             if (rt_move_blocked && !rt_ap_empty_walks) {
                 rt_fm_release();
             } else {
+                rt_fm_last_angle = angle;
+                rt_fm_last_run = run;
                 rt_fm_drive(angle, run && !rt_move_blocked, rt_frame_dt);
             }
         } else if (rt_move_blocked && !rt_ap_empty_walks) {
@@ -17211,6 +20384,7 @@ void combat_rt_poll_gamepad()
         }
     } else {
         rt_stick_last_sector = -1;
+        rt_stick_moved_since = -1.0f; // at rest: the next push takes his facing afresh
         rt_fm_release();
         rt_stick_stop();
         if (rt_traced_stick_on) {
@@ -17326,7 +20500,6 @@ void combat_rt_poll_gamepad()
     // mě jen Killian"* -- the man he had just saved, one held trigger away from being shot. So within
     // one hold that has already aimed at something, the next pick must be someone fighting you; a
     // neutral takes a fresh LT press (or the right stick), i.e. a decision, never a leftover finger.
-    static bool rt_lt_hold_aimed = false;
     if (!ltAim) {
         rt_lt_hold_aimed = false;
     }
@@ -17364,9 +20537,8 @@ void combat_rt_poll_gamepad()
     // want. The cursor is glued to the locked critter's on-screen center every frame so the aim
     // point tracks it (the stick no longer free-aims while locked). Edge-triggered with a
     // re-center arm: one push steps exactly one target and a held stick doesn't spin.
-    // Tracks whether WE forced the crosshair cursor for a lock, so we only revert
+    // rt_lock_set_crosshair tracks whether WE forced the crosshair cursor for a lock, so we only revert
     // it on unlock (and don't clobber a crosshair the player set themselves).
-    static bool rt_lock_set_crosshair = false;
 
     // The keyboard's Q / E: one step left / right of the current target, anchored on it exactly the
     // way a fresh right-stick push is. Nothing to step from without a lock -- hold Shift first.
@@ -18808,11 +21980,84 @@ static void rt_blast_rings_render(Rect* rect, int elevation)
     }
 }
 
-// The tile overlay (tile.cc refresh_game): the blast rings on the ground, then the tracers over them.
+// --- SQUAD ORDERS: THE FOCUS'S CHEVRON (2026-11-11) ---------------------------------------------------------------
+//
+// While the squad's focus lasts, a small red chevron sits over its head: the prompt arrows' shape and size (5 x 3 with
+// a 1 px dark rim, interact_prompt.cc ip_draw_arrow) pointing down at it, in the blast dots' red. Drawn by the tile
+// overlay like the rings, at the tile it was measured on plus an offset, so a scroll carries it along; moved, and the
+// world repainted where it was, only when it moves (rt_squad_mark_tick).
+#define RT_MARK_GAP 4 // px between the chevron's tip and the top of the sprite
+
+static bool rt_mark_cell(int dx, int row)
+{
+    return row >= 0 && row <= 2 && dx >= -row && dx <= row; // ip_arrow_in: one pixel at the tip, five at the base
+}
+
+// The chevron's box round its tip (rim included), and a pixel of air.
+static void rt_mark_rect(int x, int y, Rect* r)
+{
+    r->ulx = x - 4;
+    r->uly = y - 4;
+    r->lrx = x + 4;
+    r->lry = y + 2;
+}
+
+// The overlay's third part (rt_world_overlay): the chevrons, each clipped to what is being repainted.
+static void rt_squad_mark_render(Rect* rect, int elevation)
+{
+    int fill = colorTable[RT_RGB(31, 0, 0)]; // the blast dots' red (the F11 ring's colorTable[31744])
+    int rim = colorTable[RT_RGB(2, 2, 1)]; // the prompt arrows' rim
+    if (rim == 0) {
+        rim = colorTable[RT_RGB(2, 2, 2)];
+    }
+    for (int m = 0; m < rt_mark_count; m++) {
+        const RtSquadMark* mk = &rt_marks[m];
+        if (!mk->on || mk->elev != elevation || mk->tile < 0) {
+            continue;
+        }
+        int tx;
+        int ty;
+        if (tile_coord(mk->tile, &tx, &ty, elevation) == -1) {
+            continue;
+        }
+        int x = tx + 16 + mk->ox; // the tip
+        int y = ty + 8 + mk->oy;
+        if (x + 4 < rect->ulx || x - 4 > rect->lrx || y + 2 < rect->uly || y - 4 > rect->lry) {
+            continue;
+        }
+        // Rows count UP from the tip: a chevron pointing down at the head.
+        for (int row = -1; row <= 3; row++) {
+            for (int dx = -4; dx <= 4; dx++) {
+                bool in = rt_mark_cell(dx, row);
+                bool edge = false;
+                for (int oy = -1; oy <= 1 && !in && !edge; oy++) {
+                    for (int ox = -1; ox <= 1; ox++) {
+                        if (rt_mark_cell(dx + ox, row + oy)) {
+                            edge = true;
+                            break;
+                        }
+                    }
+                }
+                if (in || edge) {
+                    tile_overlay_line(rect, x + dx, y - row, x + dx, y - row, in ? fill : rim);
+                }
+            }
+        }
+    }
+}
+
+// The tile overlay (tile.cc refresh_game): the blast rings on the ground, then the tracers over them, then the
+// squad's chevrons over everything -- and over them the squad command mode's own marks (the outlines round who, the
+// brackets round the cursor's target; gamepad_ui through combat_rt_set_squad_mode_hooks), the topmost thing on the world.
 static void rt_world_overlay(Rect* rect, int elevation)
 {
     rt_blast_rings_render(rect, elevation);
     rt_tracers_render(rect, elevation);
+    rt_squad_mark_render(rect, elevation);
+    if (rt_squad_overlay_fn != NULL) {
+        rt_squad_overlay_fn(rect, elevation);
+    }
+    fight_hud_render(rect, elevation); // hit numbers, and how far his AP reach on his turn
 }
 
 // F8 paints the map rows over the 2D frame, overlay and all, so it draws these two again from what
@@ -19086,6 +22331,1295 @@ static void rt_blast_rings_tick()
         ring->last = now;
         ring->painted = true;
     }
+}
+
+// One chevron, put at (tile, ox, oy) or taken away (`want` false). Where it is drawn now is its stored tile under THIS
+// frame's view -- the follow camera may have moved it already, carrying the drawn pixels along -- so a move or an
+// erase repaints that, where it was last painted, and where it goes. Never reads the critter it sits over.
+static void rt_squad_mark_place(RtSquadMark* mk, bool want, int tile, int ox, int oy)
+{
+    Rect drawn;
+    bool drawnValid = false;
+    if (mk->painted && mk->elev == map_elevation && mk->tile >= 0) {
+        int tx;
+        int ty;
+        if (tile_coord(mk->tile, &tx, &ty, mk->elev) != -1) {
+            rt_mark_rect(tx + 16 + mk->ox, ty + 8 + mk->oy, &drawn);
+            drawnValid = true;
+        }
+    }
+    bool painted = mk->painted && mk->elev == map_elevation;
+
+    if (!want) {
+        bool was = mk->on;
+        mk->on = false; // first, so the repaint below no longer draws it
+        if (painted) {
+            tile_refresh_rect(&mk->last, mk->elev);
+            if (drawnValid) {
+                tile_refresh_rect(&drawn, mk->elev);
+            }
+        }
+        mk->painted = false;
+        if (was) {
+            trace_event(TRACE_FLOW, "squad-mark", "off id=%d pid=%d t=%.2f", mk->id, mk->pid, rt_clock);
+        }
+        return;
+    }
+
+    if (painted && mk->on && tile == mk->tile && ox == mk->ox && oy == mk->oy && drawnValid
+        && drawn.ulx == mk->last.ulx && drawn.uly == mk->last.uly && drawn.lrx == mk->last.lrx
+        && drawn.lry == mk->last.lry) {
+        return; // unchanged: every repaint of the world under it draws it again
+    }
+
+    bool was = mk->on;
+    Rect last = mk->last;
+    mk->on = true;
+    mk->tile = tile;
+    mk->elev = map_elevation;
+    mk->ox = ox;
+    mk->oy = oy;
+    if (painted) {
+        tile_refresh_rect(&last, map_elevation);
+        if (drawnValid) {
+            tile_refresh_rect(&drawn, map_elevation);
+        }
+    }
+    int tx;
+    int ty;
+    tile_coord(tile, &tx, &ty, map_elevation);
+    Rect now;
+    rt_mark_rect(tx + 16 + ox, ty + 8 + oy, &now);
+    tile_refresh_rect(&now, map_elevation);
+    mk->last = now;
+    mk->painted = true;
+    if (!was) {
+        trace_event(TRACE_FLOW, "squad-mark", "on id=%d pid=%d tile=%d t=%.2f", mk->id, mk->pid, tile, rt_clock);
+    }
+}
+
+// A critter about to be freed: its chevron forgets it (the tick erases it from its stored tile, never reading it).
+static void rt_squad_mark_forget(Object* obj)
+{
+    for (int m = 0; m < rt_mark_count; m++) {
+        if (rt_marks[m].obj == obj) {
+            rt_marks[m].obj = NULL;
+        }
+    }
+}
+
+// Once a frame (beside the rings): a chevron up over every live focus -- the squad's and each companion's own (SQUAD
+// COMMAND), one per critter -- over its head as it moves, and gone with it. Hidden, like the rings, while the dude
+// cannot act or a script owns the scene.
+static void rt_squad_mark_tick()
+{
+    Object* want[RT_SQUAD_MARKS_MAX];
+    int wantCount = 0;
+    if (obj_dude != NULL && rt_is_combatant(obj_dude) && !combat_rt_script_ui_locked()) {
+        if (rt_focus_live()) {
+            want[wantCount++] = rt_squad_focus;
+        }
+        for (int i = 0; i < rt_squad_order_count && wantCount < RT_SQUAD_MARKS_MAX; i++) {
+            Object* f = rt_squad_orders[i].focus;
+            if (f == NULL || !rt_focus_obj_live(f)) {
+                continue;
+            }
+            bool dup = false;
+            for (int w = 0; w < wantCount; w++) {
+                dup = dup || want[w] == f;
+            }
+            if (!dup) {
+                want[wantCount++] = f;
+            }
+        }
+    }
+
+    // Away with every chevron nobody wants any more -- a freed critter's among them (rt_squad_mark_forget).
+    for (int m = 0; m < rt_mark_count;) {
+        RtSquadMark* mk = &rt_marks[m];
+        bool wanted = false;
+        for (int w = 0; w < wantCount && mk->obj != NULL; w++) {
+            wanted = wanted || want[w] == mk->obj;
+        }
+        if (!wanted) {
+            rt_squad_mark_place(mk, false, -1, 0, 0);
+            rt_marks[m] = rt_marks[--rt_mark_count];
+            continue;
+        }
+        m++;
+    }
+
+    // ...and every wanted one over its critter's head (a live focus: in the registry, so safe to read).
+    for (int w = 0; w < wantCount; w++) {
+        Object* f = want[w];
+        RtSquadMark* mk = NULL;
+        for (int m = 0; m < rt_mark_count; m++) {
+            if (rt_marks[m].obj == f) {
+                mk = &rt_marks[m];
+                break;
+            }
+        }
+        if (mk == NULL) {
+            if (rt_mark_count >= RT_SQUAD_MARKS_MAX) {
+                continue;
+            }
+            mk = &rt_marks[rt_mark_count++];
+            memset(mk, 0, sizeof(*mk));
+            mk->obj = f;
+            mk->id = f->id;
+            mk->pid = f->pid;
+            mk->tile = -1;
+            mk->elev = -1;
+        }
+        bool ok = f->elevation == map_elevation;
+        int tile = f->tile;
+        int ox = 0;
+        int oy = 0;
+        int tx;
+        int ty;
+        Rect bounds;
+        if (!ok || tile < 0 || tile_coord(tile, &tx, &ty, map_elevation) == -1) {
+            ok = false;
+        } else {
+            obj_bound(f, &bounds);
+            if (bounds.lrx <= bounds.ulx || bounds.lry <= bounds.uly) {
+                ok = false;
+            } else {
+                ox = (bounds.ulx + bounds.lrx) / 2 - (tx + 16);
+                oy = bounds.uly - RT_MARK_GAP - (ty + 8);
+            }
+        }
+        rt_squad_mark_place(mk, ok, tile, ox, oy);
+    }
+}
+
+// --- SQUAD ORDERS: THE ORDER (Fallout 2 Realtime, 2026-11-11, his design "B", „Obojí, nejdřív B“) ---------------
+//
+// LT + a D-pad tap (gamepad_ui.cc) orders every companion at once -- the party members on the map that are alive and
+// awake:
+//   Up    ATTACK: the LT-locked target becomes the squad's focus; every companion that can get at it goes for it first
+//         while it lives (rt_focus_wanted). No lock, or one on his side, is refused; a neutral one is taken since
+//         2026-11-14, and the companions start that fight (rt_squad_command).
+//   Down  FOLLOW: COMBAT CONTROL Distance "Stay close".
+//   Left  HOLD:   Distance "Stay".
+//   Right CHARGE: Distance "Charge".
+// The last three are written the way the dialogue's COMBAT CONTROL panel writes them (rt_party_set_distance), so the
+// value is saved and shows there; a companion party.txt does not allow that value (Vic will not charge, Goris only
+// charges) keeps its own, as the panel greys it out. The focus is not saved: it ends with its target's death, its
+// leaving the floor, a map change or a load, or the next ATTACK. FOLLOW / HOLD / CHARGE leave it be.
+// The nearest companion that took the order says so over its head. True = somebody took it (the caller buzzes on
+// false).
+#if FALLOUT_RT_GAME == 2
+// The panel's way to a Distance (game_dialog.cc): a companion on a preset disposition goes to its Custom packet first
+// (aiSetDisposition 0 -- the packet aiSave keeps, and the one the panel's CUSTOM writes), then the value is written
+// (aiSetDistance). NULL = done, else why not.
+static const char* rt_party_set_distance(Object* c, int distance)
+{
+    if (!partyMemberSupportsDistance(c, distance)) {
+        return "unsupported";
+    }
+    int disposition = aiGetDisposition(c);
+    // A generic packet (no disposition) has no Custom of its own -- the panel's buttons misjump there (Chicken, Karl,
+    // Jonny, Lloyd, the Pariah dog), and writing it would change every critter that shares the packet.
+    if (disposition < 0 || !partyMemberSupportsDisposition(c, 0)) {
+        return "no-custom";
+    }
+    if (disposition > 0) {
+        int packet = c->data.critter.combat.aiPacket;
+        aiSetDisposition(c, 0);
+        if (aiGetDisposition(c) != 0) {
+            c->data.critter.combat.aiPacket = packet; // the jump missed its Custom packet: leave it as it was
+            return "no-custom";
+        }
+    }
+    if (aiSetDistance(c, distance) != 0) {
+        return "refused";
+    }
+    return NULL;
+}
+#else
+// Fallout 1 has no COMBAT CONTROL: the Distance is ours (RtSquadPref.distance, saved in RTSQ), and every companion --
+// Ian, Dogmeat, Tycho, Katja -- takes every one. NULL = done.
+static const char* rt_party_set_distance(Object* c, int distance)
+{
+    RtSquadPref* p = c != NULL ? rt_squad_pref_get(c->id) : NULL;
+    if (p == NULL) {
+        return "full";
+    }
+    p->distance = distance;
+    rt_squad_pref_tidy(c->id);
+    return NULL;
+}
+#endif
+
+// --- SQUAD COMMAND: THE ORDER (Fallout 2 Realtime, 2026-11-12, his design "A") ------------------------------------
+//
+// One function gives every order, to every companion at once (`who` NULL: the party members on the dude's floor,
+// alive and awake -- design B's LT + D-pad, and the squad command mode's "All") or to one (`who`, the mode's LB / RB):
+//   ATTACK     `target` -- an enemy (fighting him, or one by nature: the red outline) or, since 2026-11-14, a neutral
+//              (the yellow one, whose fight the companions then start) -- is attacked first while it lives: for All the
+//              squad's focus (design B, which also clears every companion's own), for one that one's own focus. It
+//              lifts hold fire and ends the post of whoever took it.
+//   FOLLOW     Distance "Stay close" (design B), and the regroup: the posts and the companions' own foci end; for All
+//              the squad's focus too, for one it ignores the squad's until its next ATTACK. A companion whose packet
+//              cannot take Stay close (party.txt) still regroups if it had a post or a focus of its own.
+//   HOLD       Distance "Stay" (design B). A post stays: it is a Stay already.
+//   CHARGE     Distance "Charge" (design B); lifts hold fire and ends the post of whoever took it.
+//   GO         `tile`: they walk there and hold it -- the post, Distance "Stay" at that tile in a fight and out of one
+//              -- the nearest of them the tile itself, the others the nearest free tiles round it (rt_squad_go_assign).
+//              A tile nobody can reach is refused: "Can't get there." Taken out on 2026-11-13, back on 2026-11-14 at
+//              his „no to jsem myslel že vrátíš“.
+//   HOLD FIRE / OPEN FIRE   (rt_squad_holds_fire) -- saved, kept till OPEN FIRE, an ATTACK or a CHARGE.
+//   HEAL ME    the one chosen, or for All the nearest that carries something to heal with, comes to him and doses him
+//              (rt_squad_heal_step). He unhurt: "You're fine."; nobody with supplies: "No meds."
+//   NO HEALING / HEAL AGAIN   (2026-11-13, his pick: Y in the mode, „Y No healing“ / „Y Heal me again“) the medic
+//              opt-out for each of them -- the party dialogue line's "(Stop patching me up. Save your supplies.)" /
+//              "(You can patch me up again.)", the very same state (combat_rt_medic_set_treats_player), saved with it.
+//              "Saving supplies." / "I'll patch you up." Nothing else changes, as with HOLD FIRE: no Distance, no hold
+//              fire, and a HEAL ME on its way goes on -- he asked for that one, and it never asks the opt-out. With no
+//              medic beat at all neither could change anything: refused, why=medic-off, without a word (the mode
+//              shows no Y then).
+// The nearest companion that took it says so over its head; a refusal is said by the nearest one asked. True = taken
+// (the caller clicks), false = refused (it buzzes; the mode stays open). Traced as [ACTION/squad-order], design B's
+// line with `who=` and `tile=` at its end (B's tests read it up to `speaker=`).
+static const char* const rt_squad_order_names[] = {
+    "attack", "follow", "hold", "charge", "go", "hold-fire", "open-fire", "heal-me", "no-healing", "heal-again",
+    "keep-distance",
+};
+static const char* const rt_squad_order_lines[] = {
+    "On it.", "Coming.", "Holding.", "Charging!", "Moving.", "Holding fire.", "Weapons free.", "Hold still.",
+    "Saving supplies.", "I'll patch you up.", "Keeping my distance.",
+};
+// Too few names or lines would compile and leave the last orders a NULL (the trace's %s, the floated line): the
+// COMBAT_RT_ORDER_* list and these move together.
+static_assert((int)(sizeof(rt_squad_order_names) / sizeof(rt_squad_order_names[0])) == COMBAT_RT_ORDER_COUNT,
+    "rt_squad_order_names must name every COMBAT_RT_ORDER_*");
+static_assert((int)(sizeof(rt_squad_order_lines) / sizeof(rt_squad_order_lines[0])) == COMBAT_RT_ORDER_COUNT,
+    "rt_squad_order_lines must say every COMBAT_RT_ORDER_*");
+
+// A companion the squad command reaches: a party member, alive, not knocked out, on the dude's floor.
+static bool rt_squad_member_ok(Object* c)
+{
+    return c != NULL && obj_dude != NULL && c != obj_dude && rt_is_critter(c) && isPartyMember(c)
+        && (c->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT)) == 0
+        && stat_level(c, STAT_CURRENT_HIT_POINTS) > 0 && c->elevation == obj_dude->elevation
+        && (c->flags & OBJECT_HIDDEN) == 0;
+}
+
+// `who`'s companions into out[] -- NULL = every one on the floor -- nearest the dude first. Returns how many.
+static int rt_squad_who_list(Object* who, Object** out, int max)
+{
+    int n = 0;
+    if (who != NULL) {
+        if (max > 0 && rt_squad_member_ok(who)) {
+            out[n++] = who;
+        }
+        return n;
+    }
+    Object* members[RT_SQUAD_MAX];
+    int memberCount = partyMemberObjects(members, RT_SQUAD_MAX); // Fallout 1's party list, the dude left out
+    for (int m = 0; m < memberCount; m++) {
+        if (n < max && rt_squad_member_ok(members[m])) {
+            out[n++] = members[m];
+        }
+    }
+    for (int i = 1; i < n; i++) { // nearest first; a handful, so an insertion sort
+        Object* c = out[i];
+        int d = obj_dist(c, obj_dude);
+        int j = i - 1;
+        while (j >= 0 && obj_dist(out[j], obj_dude) > d) {
+            out[j + 1] = out[j];
+            j--;
+        }
+        out[j + 1] = c;
+    }
+    return n;
+}
+
+// The trace's name for `who`.
+static void rt_squad_who_text(Object* who, char* out, size_t size)
+{
+    if (who == NULL) {
+        snprintf(out, size, "all");
+    } else {
+        snprintf(out, size, "%d", who->id);
+    }
+}
+
+// HOLD FIRE on or off for one companion, traced when it changes.
+static void rt_squad_set_hold_fire(Object* c, bool hold, const char* why)
+{
+    RtSquadPref* p = hold ? rt_squad_pref_get(c->id) : rt_squad_pref_find(c->id);
+    if (p == NULL || p->holdFire == hold) {
+        return;
+    }
+    p->holdFire = hold;
+    trace_event(TRACE_FLOW, "squad-fire", "%s id=%d pid=%d why=%s t=%.2f", hold ? "hold" : "open", c->id, c->pid, why,
+        rt_clock);
+    if (!hold) {
+        rt_squad_pref_tidy(c->id);
+    }
+}
+
+// A tile GO can send them to: on the map, on this floor, not the black past its edge, nothing standing on it.
+bool combat_rt_squad_tile_free(int tile)
+{
+    if (!rt_enabled || obj_dude == NULL || tile < 0 || !hexGridTileIsValid(tile)) {
+        return false;
+    }
+    return obj_blocking_at(NULL, tile, map_elevation) == NULL && !map_tile_is_background(tile, map_elevation);
+}
+
+// GO's tiles, one each, for list[] (see RT_SQUAD_GO_SPREAD): tiles[i] is list[i]'s, -1 = none it can reach. The one
+// nearest the GO tile gets the GO tile itself. Returns how many got one.
+static int rt_squad_go_assign(Object** list, int count, int goTile, int* tiles)
+{
+    int cand[32];
+    int candCount = rt_tiles_around(goTile, count > 1 ? RT_SQUAD_GO_SPREAD : 0, cand, 32);
+    int order[RT_SQUAD_MAX];
+    for (int i = 0; i < count; i++) {
+        order[i] = i;
+        tiles[i] = -1;
+    }
+    for (int i = 1; i < count; i++) { // nearest the GO tile first
+        int k = order[i];
+        int d = tile_dist(list[k]->tile, goTile);
+        int j = i - 1;
+        while (j >= 0 && tile_dist(list[order[j]]->tile, goTile) > d) {
+            order[j + 1] = order[j];
+            j--;
+        }
+        order[j + 1] = k;
+    }
+    int assigned = 0;
+    for (int i = 0; i < count; i++) {
+        int k = order[i];
+        Object* c = list[k];
+        int tries = 0;
+        for (int j = 0; j < candCount && tries < RT_SQUAD_GO_TRIES; j++) {
+            int t = cand[j];
+            bool taken = t == obj_dude->tile;
+            for (int m = 0; m < count && !taken; m++) {
+                taken = tiles[m] == t;
+            }
+            if (taken || !hexGridTileIsValid(t) || map_tile_is_background(t, c->elevation)
+                || obj_blocking_at(c, t, c->elevation) != NULL) {
+                continue;
+            }
+            if (t != c->tile) {
+                tries++;
+                if (make_path(c, c->tile, t, NULL, 1) <= 0) {
+                    continue;
+                }
+            }
+            tiles[k] = t;
+            assigned++;
+            break;
+        }
+    }
+    return assigned;
+}
+
+static bool rt_squad_command(Object* who, int order, Object* target, int tile, const char* noTarget)
+{
+    if (order < 0 || order >= COMBAT_RT_ORDER_COUNT || !rt_enabled || obj_dude == NULL) {
+        return false;
+    }
+    // ⚠️ SQUAD COMMAND IS REALTIME'S (MODS "Combat", 2026-11-26). In a Turn-based fight every companion takes its
+    // own original turn (its AI packet, COMBAT CONTROL), and between fights an order could only park a post or a
+    // pick that the next fight's turns ignore. So nothing is ordered there: LT + A opens no mode
+    // (combat_rt_squad_members), and LT + D-pad is refused with the buzz, as with nobody to order.
+    if (!combat_rt_enabled()) {
+        trace_event(TRACE_ACTION, "squad-order", "order=%s target=- companions=0 skipped=0 why=turn-based",
+            rt_squad_order_names[order]);
+        return false;
+    }
+    // The Distance each order writes (design B's three), RT_DIST_NONE = none. ⚠️ Every order listed: a missing entry
+    // would be 0, RT_DIST_STAY_CLOSE -- a "Stay close" written into every companion's AI packet, which the save keeps.
+    static const int distances[] = {
+        RT_DIST_NONE, // attack
+        RT_DIST_STAY_CLOSE, // follow
+        RT_DIST_STAY, // hold
+        RT_DIST_CHARGE, // charge
+        RT_DIST_NONE, // go: the post is a Stay of its own, the packet keeps its Distance (rt_party_refresh_dist)
+        RT_DIST_NONE, // hold-fire
+        RT_DIST_NONE, // open-fire
+        RT_DIST_NONE, // heal-me
+        RT_DIST_NONE, // no-healing
+        RT_DIST_NONE, // heal-again
+        RT_DIST_SNIPE, // keep-distance
+    };
+    static_assert((int)(sizeof(distances) / sizeof(distances[0])) == COMBAT_RT_ORDER_COUNT,
+        "distances must list every COMBAT_RT_ORDER_*");
+    const char* name = rt_squad_order_names[order];
+
+    Object* list[RT_SQUAD_MAX];
+    int count = rt_squad_who_list(who, list, RT_SQUAD_MAX);
+    const char* refused = NULL;
+    const char* refusalLine = NULL;
+
+    // What the order is about. ATTACK: anyone alive on this floor who is not on his side -- an enemy (fighting him, or
+    // one by nature: the red outline) or a NEUTRAL (the yellow one).
+    // ⚠️ A NEUTRAL WAS REFUSED UNTIL 2026-11-14 (why=neutral: an order was not to start a fight). In Gecko's junkyard
+    // he put the squad cursor on a peaceful ghoul and "Attack" stayed grey. Asked whether ATTACK should take neutrals
+    // too -- the companions would start the fight themselves, and the whole town could turn on him -- he said „Ano, i
+    // na neutrály“. So it is taken, and the fight starts the VANILLA way: nothing here makes the target hostile. The
+    // companions go for it (rt_focus_wanted asks for a way to it, not for hostility); their first blow that reaches it
+    // -- a hit, or a miss that nothing behind it stops (a ranged miss flies on, and a wall or a passer-by on its line
+    // takes the round instead: attackCompute) -- goes through apply_damage, whose retaliation sets the target's whoHitMe
+    // to that companion; the registry reads a whoHitMe on his side as hostile (rt_refresh_registry), and its team comes
+    // in -- a fighter that sees its own attacked by the guard rule (rt_guard_danger_source), anyone else of it that sees
+    // or hears the fight by the onlooker spread. Self-played: squad-attack-neutral.
+    if (order == COMBAT_RT_ORDER_ATTACK) {
+        if (target == NULL || !rt_in_registry(target) || !rt_is_targetable(target)) {
+            target = NULL;
+            refused = noTarget != NULL ? noTarget : "no-target";
+        } else if (rt_on_dudes_team(target) || isPartyMember(target)) {
+            refused = "friend";
+        }
+    } else {
+        target = NULL;
+    }
+    if (refused == NULL && order == COMBAT_RT_ORDER_GO && !combat_rt_squad_tile_free(tile)) {
+        refused = "tile";
+        refusalLine = "Can't get there.";
+    }
+    if (refused == NULL && order == COMBAT_RT_ORDER_HEAL_ME
+        && rt_hp_with_heal(obj_dude) >= stat_level(obj_dude, STAT_MAXIMUM_HIT_POINTS)) {
+        refused = "fine";
+        refusalLine = "You're fine.";
+    }
+    // NO HEALING / HEAL AGAIN switch the medic beat's opt-out: with no beat at all (cfg medic_enabled=0) neither could
+    // change a thing -- the dialogue's own rule, which offers no line then (combat_rt_medic_beat_enabled). No words.
+    if (refused == NULL && (order == COMBAT_RT_ORDER_NO_HEALING || order == COMBAT_RT_ORDER_HEAL_AGAIN)
+        && !combat_rt_medic_beat_enabled()) {
+        refused = "medic-off";
+    }
+    if (refused == NULL && count == 0) {
+        refused = "no-companions";
+    }
+
+    // HEAL ME: the healer -- the one chosen, or the nearest that carries something to heal with.
+    Object* healer = NULL;
+    if (refused == NULL && order == COMBAT_RT_ORDER_HEAL_ME) {
+        for (int i = 0; i < count && healer == NULL; i++) {
+            RtHealKind kind;
+            if (rt_squad_heal_item(list[i], &kind) != NULL) {
+                healer = list[i];
+            }
+        }
+        if (healer == NULL) {
+            refused = "no-meds";
+            refusalLine = "No meds.";
+        }
+    }
+
+    // GO: a tile each, or nobody can get there.
+    int goTiles[RT_SQUAD_MAX];
+    if (refused == NULL && order == COMBAT_RT_ORDER_GO && rt_squad_go_assign(list, count, tile, goTiles) == 0) {
+        refused = "no-route";
+        refusalLine = "Can't get there.";
+    }
+
+    int taken = 0;
+    int skipped = 0;
+    Object* speaker = NULL;
+    int speakerDist = INT_MAX;
+    bool speakerMeds = false; // Y's speaker carries something to heal him with
+    if (refused == NULL) {
+        for (int i = 0; i < count; i++) {
+            Object* c = list[i];
+            RtActor* a = rt_actor_of(c);
+            RtSquadOrder* o = rt_squad_order_find(c);
+            bool posted = o != NULL && o->postTile >= 0;
+            bool ownFocus = o != NULL && o->focus != NULL;
+            const char* skip = NULL;
+
+            if (distances[order] != RT_DIST_NONE) {
+                skip = rt_party_set_distance(c, distances[order]);
+                // FOLLOW is the regroup as well as Stay close: one whose packet cannot take Stay close (Goris, Marcus)
+                // still comes off its post and its own focus -- it keeps its Distance.
+                if (skip != NULL && order == COMBAT_RT_ORDER_FOLLOW && (posted || ownFocus)) {
+                    trace_event(TRACE_ACTION, "squad-order-keep", "order=%s id=%d pid=%d why=%s part=distance t=%.2f",
+                        name, c->id, c->pid, skip, rt_clock);
+                    skip = NULL;
+                }
+            }
+            // NO HEALING: one the opt-out list has no room for any more (RT_MEDIC_OPTOUT_MAX ids, one per companion --
+            // no real party gets there) did not take it: combat_rt_medic_set_treats_player would drop its id without
+            // a word (the list is never written past its end -- the load gives up the rest of the realtime chunk on a
+            // count over it).
+            if (skip == NULL && order == COMBAT_RT_ORDER_NO_HEALING && combat_rt_medic_treats_player(c)
+                && rt_medic_optout_count >= RT_MEDIC_OPTOUT_MAX) {
+                skip = "full";
+            }
+            if (skip == NULL && order == COMBAT_RT_ORDER_GO && goTiles[i] < 0) {
+                skip = "no-route";
+            }
+            if (order == COMBAT_RT_ORDER_HEAL_ME && c != healer) {
+                continue; // one heals; the others are not asked, nor counted skipped
+            }
+            if (skip != NULL) {
+                skipped++;
+                trace_event(TRACE_ACTION, "squad-order-skip", "order=%s id=%d pid=%d why=%s t=%.2f", name, c->id, c->pid,
+                    skip, rt_clock);
+                continue;
+            }
+
+            switch (order) {
+            case COMBAT_RT_ORDER_ATTACK:
+                rt_squad_set_hold_fire(c, false, "attack");
+                rt_squad_post_end(o, "attack");
+                if (who != NULL) {
+                    o = rt_squad_order_get(c);
+                    if (o != NULL) {
+                        if (o->focus != NULL && o->focus != target) {
+                            rt_focus_own_clear(o, "replaced");
+                        }
+                        o->focus = target;
+                        o->focusId = target->id;
+                        o->focusPid = target->pid;
+                        o->ignoreSquad = false;
+                        trace_event(TRACE_FLOW, "squad-focus", "own-on who=%d id=%d pid=%d tile=%d hostile=%d t=%.2f", c->id,
+                            target->id, target->pid, target->tile, rt_is_hostile(target) ? 1 : 0, rt_clock);
+                    }
+                } else if (o != NULL) {
+                    rt_focus_own_clear(o, "squad"); // the squad's focus is everyone's now
+                    o->ignoreSquad = false;
+                }
+                if (a != NULL) {
+                    rt_party_take_order(a, c, false);
+                }
+                break;
+            case COMBAT_RT_ORDER_FOLLOW:
+                rt_squad_post_end(o, "follow");
+                rt_focus_own_clear(o, "follow");
+                if (o != NULL) {
+                    // One told to follow alone ignores the squad's focus till its next ATTACK: the focus outranks
+                    // FOLLOW's leash, and "come back" must bring it back. For All the squad's focus ends below.
+                    o->ignoreSquad = who != NULL && rt_focus_live();
+                } else if (who != NULL && rt_focus_live()) {
+                    o = rt_squad_order_get(c);
+                    if (o != NULL) {
+                        o->ignoreSquad = true;
+                    }
+                }
+                if (a != NULL) {
+                    rt_party_take_order(a, c, false);
+                }
+                break;
+            case COMBAT_RT_ORDER_HOLD:
+                // "They stay where they are": in a fight any walk it is on is cut (rt_party_take_order). On its way to
+                // a post it keeps walking: a post is a Stay already (cutting the leg would snap the body to its tile
+                // and walk it on).
+                if (a != NULL) {
+                    rt_party_take_order(a, c, !posted);
+                }
+                break;
+            case COMBAT_RT_ORDER_CHARGE:
+                rt_squad_set_hold_fire(c, false, "charge");
+                rt_squad_post_end(o, "charge");
+                if (a != NULL) {
+                    rt_party_take_order(a, c, false);
+                }
+                break;
+            case COMBAT_RT_ORDER_GO:
+                if (a != NULL) {
+                    rt_party_take_order(a, c, true);
+                    if (a->state != RT_IDLE) {
+                        // Off whatever it was fighting: on its way it fights nobody, at its post it fights as Stay.
+                        a->state = RT_IDLE;
+                        a->target = NULL;
+                        a->weapon_checked = false;
+                        a->plan_valid = false;
+                        a->no_path_since = -1.0f;
+                        a->unperceived_since = -1.0f;
+                    }
+                }
+                rt_squad_cut_walk(a, c, "go"); // out of a fight too: its script's follow
+                rt_squad_heal_end(o, "go");
+                rt_squad_post_set(c, goTiles[i], who != NULL ? "go" : "go-all");
+                break;
+            case COMBAT_RT_ORDER_KEEP_DISTANCE:
+                // KEEP DISTANCE (2026-11-17, his „můžu vicovi říct pomocí LT+A at se drží daleko?“ → „Ano, přidej“): the
+                // dialogue panel's Distance "Snipe", which the realtime fight already keeps (rt_party_snipe_step: back
+                // off from a target nearer than 10 tiles; regroup at 7 with nothing to fight). Ends a post, as CHARGE
+                // does -- a post is a Stay; hold fire is left as it is, the order is about distance only.
+                rt_squad_post_end(o, "keep-distance");
+                if (a != NULL) {
+                    rt_party_take_order(a, c, false);
+                }
+                break;
+            case COMBAT_RT_ORDER_HOLD_FIRE:
+                rt_squad_set_hold_fire(c, true, "order");
+                break;
+            case COMBAT_RT_ORDER_OPEN_FIRE:
+                rt_squad_set_hold_fire(c, false, "order");
+                break;
+            case COMBAT_RT_ORDER_NO_HEALING:
+            case COMBAT_RT_ORDER_HEAL_AGAIN: {
+                // Y (2026-11-13): the dialogue line's opt-out, the same state, written only when it changes
+                // (combat_rt_medic_set_treats_player traces every call). The medic beat reads it live, so the next
+                // beat already keeps to it; a dose already under way plays out, and so does a HEAL ME on its way.
+                bool treats = order == COMBAT_RT_ORDER_HEAL_AGAIN;
+                if (combat_rt_medic_treats_player(c) != treats) {
+                    combat_rt_medic_set_treats_player(c, treats);
+                }
+                break;
+            }
+            case COMBAT_RT_ORDER_HEAL_ME: {
+                o = rt_squad_order_get(c);
+                if (o == NULL) {
+                    continue;
+                }
+                RtHealKind kind;
+                Object* item = rt_squad_heal_item(c, &kind);
+                o->healing = true;
+                o->healSince = rt_clock;
+                o->healStuckSince = -1.0f;
+                o->healLogged = -1;
+                o->healWaitLogged = false;
+                o->followHeldLogged = false;
+                if (a != NULL) {
+                    a->unreachable_until = 0.0f;
+                }
+                rt_squad_cut_walk(a, c, "heal");
+                trace_event(TRACE_FLOW, "squad-heal", "order id=%d pid=%d item=%d kind=%d dist=%d hp=%d/%d pool=%d t=%.2f",
+                    c->id, c->pid, item != NULL ? item->pid : -1, (int)kind, obj_dist(c, obj_dude),
+                    critter_get_hits(obj_dude), stat_level(obj_dude, STAT_MAXIMUM_HIT_POINTS), combat_rt_heal_left(),
+                    rt_clock);
+                break;
+            }
+            }
+
+            taken++;
+            int d = obj_dist(c, obj_dude);
+            // Y's line (2026-11-13) comes from the nearest one with something to heal him with, when one took it --
+            // "Saving supplies." over a companion who carries none (Sulik with his knife) reads wrong. Every other
+            // order, and Y when nobody carries any: the nearest.
+            bool meds = false;
+            if (order == COMBAT_RT_ORDER_NO_HEALING || order == COMBAT_RT_ORDER_HEAL_AGAIN) {
+                RtHealKind kind;
+                meds = rt_squad_heal_item(c, &kind) != NULL;
+            }
+            if (speaker == NULL || (meds && !speakerMeds) || (meds == speakerMeds && d < speakerDist)) {
+                speaker = c;
+                speakerDist = d;
+                speakerMeds = meds;
+            }
+        }
+        if (taken == 0) {
+            // Every one skipped: party.txt refused them the Distance, GO found no way to a tile for any, or NO HEALING
+            // found the opt-out list full.
+            if (skipped == 0) {
+                refused = "no-companions";
+            } else if (order == COMBAT_RT_ORDER_GO) {
+                refused = "no-route";
+                refusalLine = "Can't get there.";
+            } else {
+                refused = order == COMBAT_RT_ORDER_NO_HEALING ? "full" : "unsupported";
+            }
+        }
+    }
+
+    // For All: FOLLOW is the regroup (2026-11-11), it ends the squad's focus, which outranks FOLLOW's leash -- "come
+    // back to me" must bring them back; ATTACK sets it. HOLD and CHARGE leave it be: held, they shoot it from where
+    // they stand; charging, they go in.
+    if (refused == NULL && who == NULL && order == COMBAT_RT_ORDER_FOLLOW) {
+        rt_focus_clear("follow");
+    }
+    if (refused == NULL && who == NULL && order == COMBAT_RT_ORDER_ATTACK) {
+        if (rt_squad_focus != NULL && rt_squad_focus != target) {
+            rt_focus_clear("replaced");
+        }
+        rt_squad_focus = target;
+        rt_squad_focus_id = target->id;
+        rt_squad_focus_pid = target->pid;
+        trace_event(TRACE_FLOW, "squad-focus", "on id=%d pid=%d tile=%d hostile=%d t=%.2f", target->id, target->pid,
+            target->tile, rt_is_hostile(target) ? 1 : 0, rt_clock);
+    }
+
+    // The nearest one that took it says so; a refusal with words to it is said by the nearest one asked.
+    if (refused == NULL && speaker != NULL) {
+        rt_squad_say(speaker, rt_squad_order_lines[order]);
+    } else if (refused != NULL && refusalLine != NULL && count > 0) {
+        rt_squad_say(list[0], refusalLine);
+    }
+
+    char targetText[16];
+    if (target != NULL) {
+        snprintf(targetText, sizeof(targetText), "%d", target->pid);
+    } else {
+        snprintf(targetText, sizeof(targetText), "-");
+    }
+    char whoText[16];
+    rt_squad_who_text(who, whoText, sizeof(whoText));
+    trace_event(TRACE_ACTION, "squad-order", "order=%s target=%s companions=%d skipped=%d why=%s speaker=%d t=%.2f who=%s tile=%d",
+        name, targetText, refused == NULL ? taken : 0, skipped, refused != NULL ? refused : "ok",
+        refused == NULL && speaker != NULL ? speaker->id : -1, rt_clock, whoText,
+        order == COMBAT_RT_ORDER_GO ? tile : -1);
+    return refused == NULL;
+}
+
+// Design B's LT + D-pad: every companion, ATTACK on the LT lock.
+bool combat_rt_squad_order(int order)
+{
+    return rt_squad_command(NULL, order, order == COMBAT_RT_ORDER_ATTACK ? rt_lock_target : NULL, -1, "no-lock");
+}
+
+bool combat_rt_squad_command(Object* who, int order, Object* target, int tile)
+{
+    return rt_squad_command(who, order, target, tile, NULL);
+}
+
+// --- SQUAD COMMAND: WHAT THE MODE ASKS (gamepad_ui.cc; see combat_rt.h) -------------------------------------------
+
+int combat_rt_squad_members(Object** out, int max)
+{
+    // Nobody to order in Turn-based (rt_squad_command): LT + A stays what A always was there, as with no
+    // companion on the map.
+    if (!combat_rt_enabled() || obj_dude == NULL || out == NULL) {
+        return 0;
+    }
+    return rt_squad_who_list(NULL, out, max);
+}
+
+bool combat_rt_squad_holds_fire(Object* who)
+{
+    if (!rt_enabled || obj_dude == NULL) {
+        return false;
+    }
+    Object* list[RT_SQUAD_MAX];
+    int count = rt_squad_who_list(who, list, RT_SQUAD_MAX);
+    for (int i = 0; i < count; i++) {
+        if (!rt_squad_holds_fire(list[i])) {
+            return false;
+        }
+    }
+    return count > 0;
+}
+
+// Y's question, as combat_rt_squad_holds_fire is X's -- over the order's own list (rt_squad_who_list, no biped filter:
+// the dialogue offers Dogmeat the line too), or the legend would never turn to "Heal me again" after a press.
+bool combat_rt_squad_medic_off(Object* who)
+{
+    if (!rt_enabled || obj_dude == NULL) {
+        return false;
+    }
+    Object* list[RT_SQUAD_MAX];
+    int count = rt_squad_who_list(who, list, RT_SQUAD_MAX);
+    for (int i = 0; i < count; i++) {
+        if (combat_rt_medic_treats_player(list[i])) {
+            return false;
+        }
+    }
+    return count > 0;
+}
+
+int combat_rt_squad_kind(Object* obj)
+{
+    if (!rt_enabled || obj == NULL || obj_dude == NULL) {
+        return COMBAT_RT_SQUAD_KIND_NONE;
+    }
+    if (obj == obj_dude) {
+        return COMBAT_RT_SQUAD_KIND_DUDE;
+    }
+    if (!rt_is_critter(obj) || critter_is_dead(obj)) {
+        return COMBAT_RT_SQUAD_KIND_NONE;
+    }
+    if (isPartyMember(obj)) {
+        return COMBAT_RT_SQUAD_KIND_COMPANION;
+    }
+    // ATTACK's rule (rt_squad_command): on this floor, alive, not on his side. An enemy -- fighting him, or one by
+    // nature: the LT lock's red -- else a neutral, the lock's yellow (rt_aim_outline_type_for), which ATTACK takes
+    // since 2026-11-14 („Ano, i na neutrály“). Fallout 1 has no squad: a neutral stays NONE there.
+    // ⚠️ A NEUTRAL ONLY WHERE THE LOCK WOULD PAINT IT YELLOW (review 2026-11-14): in his sight, or the one he is locked
+    // on -- rt_aim_outlines_update's own rule, his pick of 2026-10-15 for what he can see. The cursor takes a sprite's
+    // box (gamepad_ui.cc), and the box takes whoever a roof or a wall hides: self-played on Klamath's brick building,
+    // the cursor on its wall put a yellow ATTACK over a ghoul inside the player never saw, one A from a fight with its
+    // team (screen-squad-roof). An enemy keeps the old rule, no sight asked: it fights him, or will (by nature).
+    if (rt_in_registry(obj) && rt_is_targetable(obj) && !rt_on_dudes_team(obj)) {
+        if (rt_lock_class(obj) == 2) {
+            return COMBAT_RT_SQUAD_KIND_ENEMY;
+        }
+        if (obj == rt_lock_target || rt_lock_in_sight(obj)) {
+            return COMBAT_RT_SQUAD_KIND_NEUTRAL;
+        }
+    }
+    return COMBAT_RT_SQUAD_KIND_NONE;
+}
+
+Object* combat_rt_squad_healer(Object* who, const char** why)
+{
+    const char* dummy;
+    if (why == NULL) {
+        why = &dummy;
+    }
+    *why = "no-companions";
+    if (!rt_enabled || obj_dude == NULL) {
+        return NULL;
+    }
+    if (rt_hp_with_heal(obj_dude) >= stat_level(obj_dude, STAT_MAXIMUM_HIT_POINTS)) {
+        *why = "fine";
+        return NULL;
+    }
+    Object* list[RT_SQUAD_MAX];
+    int count = rt_squad_who_list(who, list, RT_SQUAD_MAX);
+    for (int i = 0; i < count; i++) {
+        RtHealKind kind;
+        if (rt_squad_heal_item(list[i], &kind) != NULL) {
+            *why = NULL;
+            return list[i];
+        }
+    }
+    if (count > 0) {
+        *why = "no-meds";
+    }
+    return NULL;
+}
+
+bool combat_rt_squad_can_reach(Object* who, int tile)
+{
+    if (!combat_rt_squad_tile_free(tile)) {
+        return false;
+    }
+    if (who == rt_squad_reach_who && tile == rt_squad_reach_tile && obj_dude->tile == rt_squad_reach_from) {
+        return rt_squad_reach_answer;
+    }
+    Object* list[RT_SQUAD_MAX];
+    int count = rt_squad_who_list(who, list, RT_SQUAD_MAX);
+    bool reach = false;
+    for (int i = 0; i < count && i < RT_SQUAD_GO_TRIES && !reach; i++) {
+        reach = list[i]->tile == tile || make_path(list[i], list[i]->tile, tile, NULL, 1) > 0;
+    }
+    rt_squad_reach_who = who;
+    rt_squad_reach_tile = tile;
+    rt_squad_reach_from = obj_dude->tile;
+    rt_squad_reach_answer = reach;
+    return reach;
+}
+
+int combat_rt_squad_weapons(Object* c, Object** out, int max)
+{
+    if (!rt_enabled || c == NULL || out == NULL || !rt_is_critter(c) || !isPartyMember(c)) {
+        return 0;
+    }
+    Object* hand = inven_right_hand(c);
+    int n = 0;
+    Inventory* inventory = &(c->data.inventory);
+    for (int i = 0; i < inventory->length; i++) {
+        Object* item = inventory->items[i].item;
+        if (item == NULL || !rt_squad_weapon_holdable(c, item)) {
+            continue;
+        }
+        int same = -1;
+        for (int k = 0; k < n; k++) {
+            if (out[k]->pid == item->pid) {
+                same = k;
+                break;
+            }
+        }
+        if (same >= 0) {
+            // One per weapon: the one in hand, else the fullest.
+            if (out[same] != hand && (item == hand || item_w_curr_ammo(item) > item_w_curr_ammo(out[same]))) {
+                out[same] = item;
+            }
+        } else if (n < max) {
+            out[n++] = item;
+        }
+    }
+    return n;
+}
+
+int combat_rt_squad_weapon_pick(Object* c)
+{
+    if (c == NULL || rt_squad_pref_count == 0) {
+        return -1;
+    }
+    RtSquadPref* p = rt_squad_pref_find(c->id);
+    return p != NULL ? p->weaponPid : -1;
+}
+
+bool combat_rt_squad_weapon_ready(Object* c, Object* item)
+{
+    return c != NULL && item != NULL && rt_squad_weapon_holdable(c, item) && rt_squad_weapon_loaded(c, item);
+}
+
+// ARMOR (2026-11-17, his „ať je možné si vzít i armour“ → „Přidej do LT+A“): COMBAT CONTROL's "Use best armor" from
+// the squad mode's companion wheel -- the very calls the dialogue makes (game_dialog.cc, its 'a' key):
+// _ai_search_inven_armor, the best armour in the pack better than the one worn (party members only), then wielded. No
+// animation, as in the dialogue: the armour is on at once, its AC and resistances with it (_adjust_ac). Vanilla's own
+// exception kept: its button never dresses pid 0x10000A1.
+#if FALLOUT_RT_GAME != 2
+static int rt_squad_armor_score(Object* armor)
+{
+    int score = item_ar_ac(armor);
+    for (int type = 0; type < DAMAGE_TYPE_COUNT; type++) {
+        score += item_ar_dr(armor, type) + item_ar_dt(armor, type);
+    }
+    return score;
+}
+#endif
+
+bool combat_rt_squad_can_wear_armor(Object* c)
+{
+#if FALLOUT_RT_GAME == 2
+    return c != NULL && rt_is_critter(c) && isPartyMember(c) && !critter_is_dead(c) && c->pid != 0x10000A1
+        && critter_body_type(c) == BODY_TYPE_BIPED;
+#else
+    // Fallout 1: Ian, Tycho, Katja (Dogmeat is no biped). Their sprite keeps its look; the armour's AC and
+    // resistances count (inven_wield -> adjust_ac), as in Fallout 2.
+    return c != NULL && rt_is_critter(c) && isPartyMember(c) && !critter_is_dead(c)
+        && critter_body_type(c) == BODY_TYPE_BIPED;
+#endif
+}
+
+Object* combat_rt_squad_best_armor(Object* c)
+{
+#if FALLOUT_RT_GAME == 2
+    return combat_rt_squad_can_wear_armor(c) ? _ai_search_inven_armor(c) : NULL;
+#else
+    // Fallout 1 has no _ai_search_inven_armor (vanilla's NPCs never changed armour): the same idea, by our own score
+    // -- its AC plus every damage type's resistance and threshold -- the best in its pack that beats what it wears.
+    if (!combat_rt_squad_can_wear_armor(c)) {
+        return NULL;
+    }
+    Object* worn = inven_worn(c);
+    int bestScore = worn != NULL ? rt_squad_armor_score(worn) : 0;
+    Object* best = NULL;
+    for (int i = 0; i < c->data.inventory.length; i++) {
+        Object* item = c->data.inventory.items[i].item;
+        if (item == NULL || item == worn || item_get_type(item) != ITEM_TYPE_ARMOR) {
+            continue;
+        }
+        int score = rt_squad_armor_score(item);
+        if (score > bestScore) {
+            bestScore = score;
+            best = item;
+        }
+    }
+    return best;
+#endif
+}
+
+bool combat_rt_squad_wear_best_armor(Object* c)
+{
+    if (!rt_enabled || !combat_rt_squad_can_wear_armor(c)) {
+        return false;
+    }
+    char whoText[16];
+    rt_squad_who_text(c, whoText, sizeof(whoText));
+    Object* armor = combat_rt_squad_best_armor(c);
+    if (armor == NULL) {
+        trace_event(TRACE_ACTION, "squad-order", "order=armor target=- companions=0 skipped=1 why=none speaker=%d t=%.2f who=%s tile=-1",
+            c->id, rt_clock, whoText);
+        rt_squad_say(c, "Nothing better.");
+        return false;
+    }
+    Object* worn = inven_worn(c);
+    int wasPid = worn != NULL ? worn->pid : -1;
+    int pid = armor->pid;
+    int rc = inven_wield(c, armor, 0);
+    trace_event(TRACE_FLOW, "squad-armor", "id=%d pid=%d armor=%d was=%d rc=%d ac=%d t=%.2f", c->id, c->pid, pid, wasPid, rc,
+        stat_level(c, STAT_ARMOR_CLASS), rt_clock);
+    trace_event(TRACE_ACTION, "squad-order", "order=armor target=%d companions=%d skipped=0 why=%s speaker=%d t=%.2f who=%s tile=-1",
+        pid, rc == 0 ? 1 : 0, rc == 0 ? "ok" : "refused", c->id, rt_clock, whoText);
+    if (rc != 0) {
+        return false;
+    }
+    rt_squad_say(c, "Suiting up.");
+    return true;
+}
+
+bool combat_rt_squad_set_weapon(Object* c, Object* item)
+{
+    if (!rt_enabled || c == NULL || !rt_is_critter(c) || !isPartyMember(c) || critter_is_dead(c)) {
+        return false;
+    }
+    RtActor* a = rt_actor_of(c);
+    char whoText[16];
+    rt_squad_who_text(c, whoText, sizeof(whoText));
+
+    if (item == NULL) {
+        // Auto: the AI chooses again (by skill, rt_ensure_weapon_drawn) at its next draw.
+        RtSquadPref* p = rt_squad_pref_find(c->id);
+        int was = p != NULL ? p->weaponPid : -1;
+        if (p != NULL) {
+            p->weaponPid = -1;
+            p->weaponLapsed = false;
+            p->weaponHopeless = false;
+            rt_squad_pref_tidy(c->id);
+        }
+        if (a != NULL) {
+            a->weapon_checked = false;
+            a->plan_valid = false;
+        }
+        trace_event(TRACE_FLOW, "squad-weapon", "auto id=%d pid=%d was=%d t=%.2f", c->id, c->pid, was, rt_clock);
+        trace_event(TRACE_ACTION, "squad-order", "order=weapon target=auto companions=1 skipped=0 why=ok speaker=%d t=%.2f who=%s tile=-1",
+            c->id, rt_clock, whoText);
+        rt_squad_say(c, "Got it.");
+        return true;
+    }
+
+    // Its own, a weapon, one its body can hold (the wheel offers no other) -- and one it can fire.
+    bool carried = false;
+    Inventory* inventory = &(c->data.inventory);
+    for (int i = 0; i < inventory->length && !carried; i++) {
+        carried = inventory->items[i].item == item;
+    }
+    const char* refused = NULL;
+    if (!carried) {
+        refused = "not-his";
+    } else if (!rt_squad_weapon_holdable(c, item)) {
+        refused = "cannot-hold";
+    } else if (!rt_squad_weapon_loaded(c, item)) {
+        refused = "dry";
+    }
+    RtSquadPref* p = refused == NULL ? rt_squad_pref_get(c->id) : NULL;
+    if (refused == NULL && p == NULL) {
+        refused = "full";
+    }
+    if (refused != NULL) {
+        trace_event(TRACE_ACTION, "squad-order", "order=weapon target=%d companions=0 skipped=0 why=%s speaker=-1 t=%.2f who=%s tile=-1",
+            item->pid, refused, rt_clock, whoText);
+        if (strcmp(refused, "dry") == 0) {
+            rt_squad_say(c, "Out of ammo.");
+        }
+        return false;
+    }
+    int was = p->weaponPid;
+    p->weaponPid = item->pid;
+    p->weaponLapsed = false;
+    p->weaponHopeless = false;
+    if (a != NULL) {
+        // Taken out at its next free beat (rt_squad_weapon_step) -- after the mode, with the world moving again.
+        a->weapon_checked = false;
+        a->checked_hand = NULL;
+        a->plan_valid = false;
+    }
+    trace_event(TRACE_FLOW, "squad-weapon", "pin id=%d pid=%d wpn=%d was=%d hand=%d t=%.2f", c->id, c->pid, item->pid, was,
+        inven_right_hand(c) != NULL ? inven_right_hand(c)->pid : -1, rt_clock);
+    trace_event(TRACE_ACTION, "squad-order", "order=weapon target=%d companions=1 skipped=0 why=ok speaker=%d t=%.2f who=%s tile=-1",
+        item->pid, c->id, rt_clock, whoText);
+    rt_squad_say(c, "Got it.");
+    return true;
+}
+
+void combat_rt_squad_forget_weapon(Object* c, const char* why)
+{
+    if (c == NULL || rt_squad_pref_count == 0) {
+        return;
+    }
+    RtSquadPref* p = rt_squad_pref_find(c->id);
+    if (p == NULL || p->weaponPid < 0) {
+        return;
+    }
+    trace_event(TRACE_FLOW, "squad-weapon", "auto id=%d pid=%d was=%d why=%s t=%.2f", c->id, c->pid, p->weaponPid,
+        why != NULL ? why : "-", rt_clock);
+    p->weaponPid = -1;
+    p->weaponLapsed = false;
+    p->weaponHopeless = false;
+    rt_squad_pref_tidy(c->id);
+}
+
+int combat_rt_squad_post_of(Object* c)
+{
+    return rt_squad_post_tile(c);
+}
+
+Object* combat_rt_squad_focus_of(Object* c)
+{
+    if (c == NULL) {
+        return rt_focus_live() ? rt_squad_focus : NULL;
+    }
+    return rt_focus_of(rt_actor_of(c));
+}
+
+// --- the squad command mode's slowdown (see RT_SQUAD_SLOW_SECONDS) ---
+
+// Where `p` is drawn now (its sprite's middle, the glide of smooth movement included), measured from the hex `ref` --
+// the one it stood on at the opening, a fixed spot on the map, so the camera easing under it does not count as a move.
+static int rt_squad_slow_probe_ref = -1;
+
+static bool rt_squad_drawn_at(Object* p, int ref, int* x, int* y)
+{
+    if (p == NULL || obj_dude == NULL || p->tile == -1 || p->elevation != obj_dude->elevation || ref < 0) {
+        return false;
+    }
+    int rx;
+    int ry;
+    if (tile_coord(ref, &rx, &ry, p->elevation) != 0) {
+        return false;
+    }
+    Rect b;
+    obj_bound(p, &b);
+    *x = (b.ulx + b.lrx) / 2 - rx;
+    *y = (b.uly + b.lry) / 2 - ry;
+    return true;
+}
+
+static bool rt_squad_probe_at(int* x, int* y)
+{
+    return rt_squad_drawn_at(rt_squad_slow_probe, rt_squad_slow_probe_ref, x, y);
+}
+
+// `p` moved this many pixels since (x, y), which becomes where it is now; -1 without it.
+static int rt_squad_drawn_moved(Object* p, int ref, int* x, int* y)
+{
+    int nx;
+    int ny;
+    if (!rt_squad_drawn_at(p, ref, &nx, &ny)) {
+        return -1;
+    }
+    int moved = abs(nx - *x) + abs(ny - *y);
+    *x = nx;
+    *y = ny;
+    return moved;
+}
+
+static int rt_squad_probe_moved(int* x, int* y)
+{
+    return rt_squad_drawn_moved(rt_squad_slow_probe, rt_squad_slow_probe_ref, x, y);
+}
+
+// The rate the world runs at, against real time: 1 with no mode up, the slowdown's eased fall while it runs (never
+// under RT_SQUAD_SLOW_FLOOR), 0 once it has run out -- then the world holds still, and the hold is latched and traced
+// here, the first time anyone asks after the slowdown's end (the animation clock, the combat model or the pad's
+// hold, whichever comes first in that frame).
+static float rt_squad_slow_rate()
+{
+    if (!rt_squad_mode_open) {
+        return 1.0f;
+    }
+    if (rt_squad_slow_done) {
+        return 0.0f;
+    }
+    float s = (float)(get_time() - rt_squad_slow_since) / (RT_SQUAD_SLOW_SECONDS * 1000.0f);
+    if (s >= 1.0f) {
+        rt_squad_slow_done = true;
+        rt_squad_slow_held_at = get_time();
+        rt_squad_slow_rt_held = rt_clock;
+        int moved = rt_squad_probe_moved(&rt_squad_slow_probe_x, &rt_squad_slow_probe_y);
+        rt_squad_slow_probe_held_x = rt_squad_slow_probe_x;
+        rt_squad_slow_probe_held_y = rt_squad_slow_probe_y;
+        trace_event(TRACE_FLOW, "squad-mode", "freeze after=%.2f rtSlowed=%.3f probe=%d moved=%d t=%.2f",
+            (float)(rt_squad_slow_held_at - rt_squad_slow_since) / 1000.0f, rt_clock - rt_squad_slow_rt_open,
+            rt_squad_slow_probe != NULL ? rt_squad_slow_probe->id : -1, moved, rt_clock);
+        return 0.0f;
+    }
+    if (s < 0.0f) {
+        s = 0.0f;
+    }
+    float rate = 1.0f - s * s * (3.0f - 2.0f * s); // smoothstep, from 1 down to 0
+    return rate < RT_SQUAD_SLOW_FLOOR ? RT_SQUAD_SLOW_FLOOR : rate;
+}
+
+// A line every RT_SQUAD_SLOW_TRACE_MS while it slows (from combat_rt_update, with the frame's scaled dt applied): the
+// rate, how far rt_clock and the probe got since the last line -- both less and less, then nothing at the hold.
+static void rt_squad_slow_trace(float rate)
+{
+    unsigned int now = get_time();
+    if (now - rt_squad_slow_traced_at < RT_SQUAD_SLOW_TRACE_MS) {
+        return;
+    }
+    int moved = rt_squad_probe_moved(&rt_squad_slow_probe_x, &rt_squad_slow_probe_y);
+    int dudeMoved = rt_squad_drawn_moved(obj_dude, rt_squad_slow_dude_ref, &rt_squad_slow_dude_x, &rt_squad_slow_dude_y);
+    trace_event(TRACE_FLOW, "squad-mode", "slow f=%.2f after=%.2f rt=+%.3f probe=%d moved=%d dude=%d t=%.2f", rate,
+        (float)(now - rt_squad_slow_since) / 1000.0f, rt_clock - rt_squad_slow_rt_traced,
+        rt_squad_slow_probe != NULL ? rt_squad_slow_probe->id : -1, moved, dudeMoved, rt_clock);
+    rt_squad_slow_traced_at = now;
+    rt_squad_slow_rt_traced = rt_clock;
+}
+
+// The probe for the traces: the critter on the move (walking, running) nearest the dude on his floor, else none.
+static Object* rt_squad_slow_pick_probe()
+{
+    Object* best = NULL;
+    int bestDist = INT_MAX;
+    for (int i = 0; i < rt_actor_count; i++) {
+        Object* c = rt_actors[i].obj;
+        if (c == NULL || c == obj_dude || c->tile == -1 || obj_dude == NULL || c->elevation != obj_dude->elevation
+            || critter_is_dead(c)) {
+            continue;
+        }
+        int anim = FID_ANIM_TYPE(c->fid);
+        if (anim != ANIM_WALK && anim != ANIM_RUNNING) {
+            continue;
+        }
+        int dist = obj_dist(obj_dude, c);
+        if (dist < bestDist) {
+            best = c;
+            bestDist = dist;
+        }
+    }
+    return best;
+}
+
+void combat_rt_squad_mode_set_open(bool open, const char* why)
+{
+    if (open == rt_squad_mode_open) {
+        return;
+    }
+    if (!open) {
+        // How it ended: in the slowdown (an order given at once), or after the hold -- and that the hold held: neither
+        // rt_clock nor the probe moved from the freeze to now.
+        bool held = rt_squad_slow_done;
+        int probeHeld = -1;
+        if (held && rt_squad_probe_at(&rt_squad_slow_probe_x, &rt_squad_slow_probe_y)) {
+            probeHeld = abs(rt_squad_slow_probe_x - rt_squad_slow_probe_held_x)
+                + abs(rt_squad_slow_probe_y - rt_squad_slow_probe_held_y);
+        }
+        rt_squad_mode_open = false;
+        trace_event(TRACE_FLOW, "squad-mode", "close why=%s slowed=%.2f frozen=%d heldMs=%u rtHeld=%.3f probeHeld=%d t=%.2f",
+            why != NULL ? why : "-",
+            (float)((held ? rt_squad_slow_held_at : get_time()) - rt_squad_slow_since) / 1000.0f, held ? 1 : 0,
+            held ? get_time() - rt_squad_slow_held_at : 0u, held ? rt_clock - rt_squad_slow_rt_held : 0.0f, probeHeld,
+            rt_clock);
+    } else {
+        rt_squad_mode_open = true;
+        rt_squad_slow_since = get_time();
+        rt_squad_slow_done = false;
+        rt_squad_slow_rt_open = rt_clock;
+        rt_squad_slow_rt_traced = rt_clock;
+        rt_squad_slow_traced_at = rt_squad_slow_since;
+        rt_squad_slow_probe = rt_squad_slow_pick_probe();
+        rt_squad_slow_probe_ref = rt_squad_slow_probe != NULL ? rt_squad_slow_probe->tile : -1;
+        rt_squad_slow_probe_x = 0;
+        rt_squad_slow_probe_y = 0;
+        rt_squad_probe_at(&rt_squad_slow_probe_x, &rt_squad_slow_probe_y);
+        rt_squad_slow_dude_ref = obj_dude != NULL ? obj_dude->tile : -1;
+        rt_squad_slow_dude_x = 0;
+        rt_squad_slow_dude_y = 0;
+        rt_squad_drawn_at(obj_dude, rt_squad_slow_dude_ref, &rt_squad_slow_dude_x, &rt_squad_slow_dude_y);
+        trace_event(TRACE_FLOW, "squad-mode", "open why=%s slow=%.2f probe=%d probePid=%d t=%.2f",
+            why != NULL ? why : "-", RT_SQUAD_SLOW_SECONDS, rt_squad_slow_probe != NULL ? rt_squad_slow_probe->id : -1,
+            rt_squad_slow_probe != NULL ? rt_squad_slow_probe->pid : -1, rt_clock);
+    }
+    // The cursor's reach answer belongs to one opening (the companions move between two), and so does the last line.
+    rt_squad_reach_who = NULL;
+    rt_squad_reach_tile = -1;
+    rt_squad_last_speaker = NULL;
+}
+
+bool combat_rt_squad_mode_is_open()
+{
+    return rt_squad_mode_open;
+}
+
+bool combat_rt_squad_mode_frozen()
+{
+    return rt_squad_mode_open && rt_squad_slow_rate() <= 0.0f;
+}
+
+float combat_rt_world_rate()
+{
+    return rt_enabled ? rt_squad_slow_rate() * rt_perfect_rate() : 1.0f;
+}
+
+void combat_rt_set_squad_mode_hooks(CombatRtSquadOverlayFn overlay, CombatRtSquadForgetFn forget)
+{
+    rt_squad_overlay_fn = overlay;
+    rt_squad_forget_fn = forget;
 }
 
 // actions.cc, at a flight's launch (action_rt_launch_flight): the tile it flies to (RtInFlight.landTile).
@@ -20170,9 +24704,33 @@ static void rt_master_guards_tick()
 
 // The pad drives the view in the original's fight only while the mouse is not in use: a mouse player there
 // scrolls by the screen's edge, as in the original, and the two would fight over the view.
+//
+// THE CURSOR ON HIS TURN (2026-12-14, his „chtěl bych right joystickem a u steam decku tím padem který je jako
+// myš ... ovládat skrze to“, and of the two offers „Jen v tahovém boji“). With no lock the right stick moves the
+// original's own pointer there, as a real mouse beside the pad does (the Deck's trackpad), and the pointer is what
+// it points at without a mode to switch: an enemy = the attack cursor with the chance over him, a thing to use =
+// the hand, the ground = the hex with its AP. A (or the mouse's button) clicks it, RT shoots the one under it. It
+// comes up on him (or on the enemy it last pointed at) and stays up while he thinks; LT's lock, a step, or the
+// end of his turn put it away. Pushed against the screen's edge it looks further (rt_tb_cursor_look: the camera
+// lets go of him until then). Out of a turn-based fight the right stick picks people and things as before.
+static bool rt_tb_cursor_up = false;
+static bool rt_tb_cursor_stick = false; // the stick moved it last, not the mouse
+static bool rt_tb_cursor_manual = false; // the mouse's right button chose a cursor by hand: left alone
+static bool rt_tb_cursor_look = false; // the view was scrolled with it
+static int rt_tb_cursor_tile = -1; // where he stood as it came up
+static int rt_tb_cursor_mode = -1; // the cursor we set last
+static unsigned int rt_tb_cursor_push_ms = 0;
+static Object* rt_tb_cursor_enemy = NULL; // the one it last pointed at (compared, never read: rt_lock_cand_has)
+
 static bool rt_tb_pad_drives()
 {
-    return gamepad_ui_get_controller() != NULL && !gamepad_ui_mouse_in_use();
+    if (gamepad_ui_get_controller() == NULL) {
+        return false;
+    }
+    if (rt_tb_cursor_up) {
+        return !rt_tb_cursor_look;
+    }
+    return !gamepad_ui_mouse_in_use();
 }
 
 bool combat_rt_follow_cam_on()
@@ -20198,15 +24756,14 @@ static int rt_tb_stick_sector = -1;
 // the fight -- is let go first (the original's kb_clear at his turn start). LT is not on this list: aiming is
 // no action, and holding it through an enemy's turn is how you keep your eye on him.
 static bool rt_tb_stick_armed = false;
+static unsigned int rt_tb_stick_epoch = 0; // gamepad_ui_input_epoch as the stick's last tick saw it
 static bool rt_tb_rt_armed = false;
 static bool rt_tb_r3_armed = false;
 static bool rt_tb_prev_rt = false;
 static bool rt_tb_prev_r3 = false;
 static bool rt_tb_prev_lt = false;
-// The lock's own state, the realtime poll's twins (that poll never runs in Turn-based).
+// The lock's own state, the realtime poll's twin (that poll never runs in Turn-based).
 static bool rt_tb_lt_owns_lock = false;
-static bool rt_tb_lt_hold_aimed = false;
-static bool rt_tb_set_crosshair = false;
 static unsigned int rt_tb_cam_ms = 0;
 
 static void rt_tb_walk_forget()
@@ -20221,10 +24778,19 @@ static void rt_tb_walk_forget()
 // What RT takes without a lock: realtime's own pick (rt_unlocked_attack_target -- the nearest enemy in the
 // weapon's reach with a clean line, an unconscious one after the active, then an animal) over the original's
 // enemies (rt_tb_hostile). NULL: nobody, and the press buzzes.
+static Object* rt_tb_cursor_pick(int radius);
+
 static Object* rt_tb_attack_target(int hitMode)
 {
     if (rt_lock_target != NULL && rt_is_targetable(rt_lock_target)) {
         return rt_lock_target;
+    }
+    // The cursor says whom: the one under it, or so near that the trigger was plainly meant for him.
+    if (rt_tb_cursor_up) {
+        Object* pointed = rt_tb_cursor_pick(RT_MOUSE_AIM_RADIUS);
+        if (pointed != NULL) {
+            return pointed;
+        }
     }
     rt_tb_cands_refresh(true);
     return rt_unlocked_attack_target(hitMode, true);
@@ -20252,6 +24818,17 @@ static void rt_tb_stick_tick(bool canStart)
     float y = pad != NULL ? SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY) / RT_GAMEPAD_AXIS_MAX : 0.0f;
     bool pushed = x * x + y * y > RT_GAMEPAD_DEADZONE * RT_GAMEPAD_DEADZONE;
 
+    // A SCREEN WITH ITS OWN LOOP CLOSED SINCE THE LAST TICK (Fallout 2's review 2026-11-30: the inventory on
+    // BACK, the pause menu on START, the loot window, the character sheet). Their highlight moves with this stick,
+    // and this pump does not run inside their loops, so the wheel and screen test below never saw them: a push
+    // still held as one closed walked him at once, every hex paid. Each of them bumps the input epoch on its way
+    // out -- the push has to come back to the middle first, as after a wheel.
+    unsigned int epoch = gamepad_ui_input_epoch();
+    if (epoch != rt_tb_stick_epoch) {
+        rt_tb_stick_epoch = epoch;
+        rt_tb_stick_armed = false;
+    }
+
     // Over: at its end, at 0 AP, against something. (Not by the art: the walk's first frames still show the
     // stand, until object_move's first step.)
     if (rt_tb_walk_on && anim_busy(obj_dude) == 0) {
@@ -20276,6 +24853,9 @@ static void rt_tb_stick_tick(bool canStart)
             anim_move_truncate(obj_dude);
             rt_tb_walk_stopping = true;
         }
+        // A push that aims a wheel (the drug, weapon and ammo wheels aim with this stick) or moves about a screen
+        // is not a walk: held on as it closes, it must come back to the middle first -- every hex here costs AP.
+        rt_tb_stick_armed = false;
         return;
     }
 
@@ -20403,6 +24983,191 @@ static void rt_tb_stick_tick(bool canStart)
         rotation, dist, run ? 1 : 0, obj_dude->data.critter.combat.ap, combat_free_move, obj_dude->tile);
 }
 
+bool combat_rt_tb_cursor_on()
+{
+    return rt_tb_cursor_up;
+}
+
+bool combat_rt_tb_cursor_over_world()
+{
+    int mx;
+    int my;
+    mouse_get_position(&mx, &my);
+    return rt_point_in_world(mx, my);
+}
+
+// The enemy under the pointer (his pixels, else his box), or the nearest within `radius` of his box.
+static Object* rt_tb_cursor_pick(int radius)
+{
+    int mx;
+    int my;
+    mouse_get_position(&mx, &my);
+    if (!rt_point_in_world(mx, my)) {
+        return NULL;
+    }
+    Object* under = object_under_mouse(OBJ_TYPE_CRITTER, false, map_elevation);
+    if (under != NULL && rt_mouse_enemy(under) && rt_is_targetable(under)) {
+        return under;
+    }
+
+    rt_tb_cands_refresh(false);
+    Object* best = NULL;
+    int bestScore = radius * radius + 1;
+    for (int i = 0; i < rt_lock_cand_count(); i++) {
+        Object* critter = rt_lock_cand(i);
+        if (critter->elevation != map_elevation || (critter->flags & OBJECT_HIDDEN) != 0 || !rt_mouse_enemy(critter)
+            || !rt_is_targetable(critter)) {
+            continue;
+        }
+        Rect b;
+        obj_bound(critter, &b);
+        int dx = mx < b.ulx ? b.ulx - mx : (mx > b.lrx ? mx - b.lrx : 0);
+        int dy = my < b.uly ? b.uly - my : (my > b.lry ? my - b.lry : 0);
+        int score = dx * dx + dy * dy;
+        if (score < bestScore) {
+            bestScore = score;
+            best = critter;
+        }
+    }
+    return best;
+}
+
+Object* combat_rt_tb_cursor_target()
+{
+    return rt_tb_cursor_up && !rt_tb_cursor_manual ? rt_tb_cursor_pick(0) : NULL;
+}
+
+// Something the hand does something with: a thing on the ground, a door, a body -- or a bystander, to look at.
+static bool rt_tb_cursor_usable()
+{
+    Object* thing = object_under_mouse(-1, true, map_elevation);
+    if (thing == NULL || thing == obj_dude) {
+        return false;
+    }
+    switch (FID_TYPE(thing->fid)) {
+    case OBJ_TYPE_ITEM:
+    case OBJ_TYPE_CRITTER:
+        return true;
+    case OBJ_TYPE_SCENERY:
+        return proto_action_can_use(thing->pid);
+    }
+    return false;
+}
+
+static void rt_tb_cursor_off(const char* why)
+{
+    if (!rt_tb_cursor_up) {
+        return;
+    }
+    rt_tb_cursor_up = false;
+    rt_tb_cursor_look = false;
+    int mode = gmouse_3d_get_mode();
+    if (mode == GAME_MOUSE_MODE_ARROW || mode == GAME_MOUSE_MODE_CROSSHAIR) {
+        gmouse_3d_set_mode(GAME_MOUSE_MODE_MOVE);
+    }
+    rt_tb_pad_trace("cursor", "off", NULL, true, why);
+}
+
+void combat_rt_tb_cursor_wake(bool stick)
+{
+    if (!combat_rt_tb_fight() || obj_dude == NULL) {
+        return;
+    }
+    rt_tb_cursor_push_ms = get_time();
+    rt_tb_cursor_stick = stick;
+    if (stick) {
+        rt_tb_cursor_manual = false;
+    }
+    if (rt_tb_cursor_up) {
+        return;
+    }
+    rt_tb_cursor_up = true;
+    rt_tb_cursor_manual = false;
+    rt_tb_cursor_look = false;
+    rt_tb_cursor_mode = -1;
+    rt_tb_cursor_tile = obj_dude->tile;
+    Object* from = NULL;
+    if (stick) {
+        // Hidden, it could be anywhere: a mouse's pointer stays where the hand left it, the stick's starts where
+        // he is looked for.
+        rt_tb_cands_refresh(true);
+        if (rt_lock_cand_has(rt_tb_cursor_enemy) && rt_is_targetable(rt_tb_cursor_enemy)
+            && rt_obj_on_screen(rt_tb_cursor_enemy)) {
+            from = rt_tb_cursor_enemy;
+        } else if (rt_obj_on_screen(obj_dude)) {
+            from = obj_dude;
+        }
+        if (from != NULL) {
+            Rect b;
+            obj_bound(from, &b);
+            mouse_set_position((b.ulx + b.lrx) / 2, (b.uly + b.lry) / 2);
+        }
+    }
+    rt_tb_pad_trace("cursor", "on", from, true, stick ? "stick" : "mouse");
+}
+
+bool combat_rt_tb_cursor_edge(bool atEdge)
+{
+    if (!rt_tb_cursor_up || !atEdge) {
+        return false;
+    }
+    // ⚠️ ONLY WHILE IT IS PUSHED THERE: a pointer parked on the edge must not drag the view by itself (his
+    // 2026-10-08 „ta sračka mě tahá kameru stále doleva“). A mouse keeps the original's scroll while in use.
+    bool pushed = rt_tb_cursor_stick ? elapsed_time(rt_tb_cursor_push_ms) < 150 : gamepad_ui_mouse_in_use();
+    if (!pushed) {
+        return false;
+    }
+    rt_tb_cursor_look = true;
+    return true;
+}
+
+// What the pointer is, every frame of his turn it is up (after the stick's step and the lock, before RT).
+static void rt_tb_cursor_tick(bool ready)
+{
+    if (!rt_tb_cursor_up) {
+        return;
+    }
+    if (gamepad_ui_get_controller() == NULL) {
+        rt_tb_cursor_off("no-pad");
+        return;
+    }
+    if (rt_tb_walk_on || obj_dude->tile != rt_tb_cursor_tile) {
+        rt_tb_cursor_off("walk"); // the view follows him again, and A is the prompt's where he stops
+        return;
+    }
+    if (!ready || radial_wheel_is_open()) {
+        return;
+    }
+    int mode = gmouse_3d_get_mode();
+    if (mode > GAME_MOUSE_MODE_CROSSHAIR) {
+        rt_tb_cursor_mode = -1; // a rope or a skill is armed: that cursor is its own
+        return;
+    }
+    if (!rt_tb_cursor_stick && rt_tb_cursor_mode != -1 && mode != rt_tb_cursor_mode) {
+        rt_tb_cursor_manual = true; // the mouse's right button, the original's own switch
+    }
+    if (rt_tb_cursor_manual || !combat_rt_tb_cursor_over_world()) {
+        return;
+    }
+
+    Object* enemy = rt_tb_cursor_pick(0);
+    int want = enemy != NULL ? GAME_MOUSE_MODE_CROSSHAIR
+        : rt_tb_cursor_usable() ? GAME_MOUSE_MODE_ARROW
+                                : GAME_MOUSE_MODE_MOVE;
+    if (want != rt_tb_cursor_mode || (enemy != NULL && enemy != rt_tb_cursor_enemy)) {
+        rt_tb_pad_trace("cursor", enemy != NULL ? "enemy" : want == GAME_MOUSE_MODE_ARROW ? "thing" : "ground", enemy,
+            true, NULL);
+    }
+    if (mode != want) {
+        gmouse_3d_set_mode(want);
+    }
+    rt_tb_cursor_mode = want;
+    if (enemy != NULL) {
+        rt_tb_cursor_enemy = enemy;
+        gmouse_3d_show_to_hit(enemy);
+    }
+}
+
 // LT, the right stick, RT and R3 -- in the original's fight on his turn (`ready`: the bar is his and the body
 // free) and between fights, where RT on someone opens the fight with the dude's attack (combat_attack_this
 // -> combat(), the original's own way in; main.cc runs this from the main loop's top level, since the whole
@@ -20432,15 +25197,15 @@ static void rt_tb_aim_tick(bool ready)
     bool ltEdge = ltAim && !rt_tb_prev_lt;
     rt_tb_prev_lt = ltAim;
     if (!ltAim) {
-        rt_tb_lt_hold_aimed = false;
+        rt_lt_hold_aimed = false;
     }
     if (ltAim && rt_lock_target == NULL) {
         // The press picks from the critters as they stand now; a hold with nothing to take asks again at the
         // list's own pace (a map's critters gathered every frame would be a cost for nothing).
         rt_tb_cands_refresh(ltEdge);
-        rt_lock_target = rt_lock_pick_initial(rt_tb_lt_hold_aimed ? 2 : 0);
+        rt_lock_target = rt_lock_pick_initial(rt_lt_hold_aimed ? 2 : 0);
         if (rt_lock_target != NULL) {
-            rt_tb_lt_hold_aimed = true;
+            rt_lt_hold_aimed = true;
             rt_tb_lt_owns_lock = true;
             gsound_play_sfx_file("ib1p1xx1");
             rt_tb_pad_trace("LT", "lock", rt_lock_target, true, NULL);
@@ -20480,6 +25245,11 @@ static void rt_tb_aim_tick(bool ready)
         }
     }
 
+    // A lock has the pointer from here (its own crosshair below, so ours goes first).
+    if (rt_lock_target != NULL) {
+        rt_tb_cursor_off("lock");
+    }
+
     // WHAT RT WILL HIT, ON SCREEN: the pointer glued on the locked one in the original's attack cursor, and
     // its chance over him every frame (the original paints it only after the pointer rests 250 ms, which a
     // glued one never does). The CROSSHAIR mode also lights the original's target outlines in a fight
@@ -20492,17 +25262,19 @@ static void rt_tb_aim_tick(bool ready)
         }
         if (gmouse_3d_get_mode() != GAME_MOUSE_MODE_CROSSHAIR) {
             gmouse_3d_set_mode(GAME_MOUSE_MODE_CROSSHAIR);
-            rt_tb_set_crosshair = true;
+            rt_lock_set_crosshair = true;
         }
         if (gmouse_3d_get_mode() == GAME_MOUSE_MODE_CROSSHAIR) {
             gmouse_3d_show_to_hit(rt_lock_target);
         }
-    } else if (rt_tb_set_crosshair) {
+    } else if (rt_lock_set_crosshair) {
         if (gmouse_3d_get_mode() == GAME_MOUSE_MODE_CROSSHAIR) {
             gmouse_3d_set_mode(GAME_MOUSE_MODE_MOVE);
         }
-        rt_tb_set_crosshair = false;
+        rt_lock_set_crosshair = false;
     }
+
+    rt_tb_cursor_tick(ready);
 
     // RT and R3 on their PRESS: one press, one attack. Each must have come up inside this turn first.
     bool rtNow = gamepad_ui_attack_held();
@@ -20530,7 +25302,9 @@ static void rt_tb_aim_tick(bool ready)
             } else {
                 // The original's click on him in the attack cursor: its AP, range, ammo and aim messages, the
                 // called-shot window for an AIMED slot -- and out of a fight, the fight, he first.
-                rt_tb_pad_trace("RT", "attack", target, true, rt_lock_target == target ? "lock" : "pick");
+                rt_tb_pad_trace("RT", "attack", target, true,
+                    rt_lock_target == target ? "lock" : rt_tb_cursor_up && rt_tb_cursor_pick(RT_MOUSE_AIM_RADIUS) == target ? "cursor"
+                                                                                                                         : "pick");
                 combat_attack_this(target);
                 // Out of a fight the whole fight has just run inside that call (the map may even have changed):
                 // nothing measured above is true any more.
@@ -20587,6 +25361,15 @@ void combat_rt_tb_cam_tick()
     }
 }
 
+static void rt_tb_presses_rearm()
+{
+    SDL_GameController* pad = gamepad_ui_get_controller();
+    rt_tb_prev_rt = gamepad_ui_attack_held();
+    rt_tb_rt_armed = !rt_tb_prev_rt;
+    rt_tb_prev_r3 = pad != NULL && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK) != 0;
+    rt_tb_r3_armed = !rt_tb_prev_r3;
+}
+
 void combat_rt_tb_turn_begin()
 {
     if (!combat_rt_tb_fight() || obj_dude == NULL) {
@@ -20596,10 +25379,7 @@ void combat_rt_tb_turn_begin()
     float x = pad != NULL ? SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX) / RT_GAMEPAD_AXIS_MAX : 0.0f;
     float y = pad != NULL ? SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY) / RT_GAMEPAD_AXIS_MAX : 0.0f;
     rt_tb_stick_armed = x * x + y * y <= RT_GAMEPAD_DEADZONE * RT_GAMEPAD_DEADZONE;
-    rt_tb_prev_rt = gamepad_ui_attack_held();
-    rt_tb_rt_armed = !rt_tb_prev_rt;
-    rt_tb_prev_r3 = pad != NULL && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK) != 0;
-    rt_tb_r3_armed = !rt_tb_prev_r3;
+    rt_tb_presses_rearm();
     rt_tb_stick_sector = -1;
     rt_tb_walk_forget();
 }
@@ -20617,6 +25397,7 @@ void combat_rt_tb_turn_tick(bool ready)
 
 void combat_rt_tb_turn_end()
 {
+    rt_tb_cursor_off("turn");
     // The walk may still be finishing its last paid hex in combat_turn_run: it is the original's now.
     rt_tb_walk_forget();
     rt_tb_stick_sector = -1;
@@ -20650,6 +25431,8 @@ void combat_rt_update(float dt)
     // owns combat_state, combat.ap and the pending attack, and nothing here may touch them. A Turn-based
     // fight blocks inside combat(), so this does not even run during one -- except on the frame a loaded
     // mid-fight save resumes it (rt_world_live).
+    // A mode chosen in the pause menu or MODS takes over here, on the first frame no fight is on.
+    rt_combat_mode_switch_tick();
     bool realtime = rt_realtime;
 
     if (realtime) {
@@ -20667,13 +25450,16 @@ void combat_rt_update(float dt)
     // every in-flight commit are all keyed off rt_clock, so none of them tick while you choose.
     // (gamepad_ui additionally suspends the engine's own background processes, which is what stops
     // the animations; this half stops the combat model.)
-    if (radial_wheel_is_open()) {
+    // SQUAD COMMAND: the squad command mode holds it exactly as a wheel does (combat_rt_squad_mode_set_open) -- an
+    // order is a decision too, given with the world held still -- but only once its slowdown has run out (his pick:
+    // first a slowdown, then the stop; rt_squad_slow_rate, below).
+    if (rt_world_frozen()) {
         return;
     }
 
     // The fight ended last frame: the map scripts get their look now, as vanilla's did at
     // combat_over, and nothing else runs this frame -- one of them may change the map.
-    // (Realtime's fight end only; Turn-based runs vanilla's own after combat_over.)
+    // (Realtime's fight end only; Turn-based runs vanilla's own after _combat_over.)
     if (realtime && rt_map_update_on_exit) {
         rt_map_update_on_exit = false;
         if (!rt_engaged && !isInCombat() && !dialog_active()) {
@@ -20691,7 +25477,21 @@ void combat_rt_update(float dt)
     rt_sample_speed_mult();
     dt *= combat_rt_time_scale();
 
+    // ...and the squad command mode's slowdown (RT_SQUAD_SLOW_SECONDS) rides it on its way to the hold above: the same
+    // one number, eased from 1 toward 0, so the whole combat model winds down together. It is kept out of
+    // combat_rt_time_scale on purpose -- that one also times every animation as it starts (compute_tpf); the
+    // animations get this rate through their own clock instead (combat_rt_world_rate).
+    float squadSlow = rt_squad_slow_rate();
+    if (squadSlow < 1.0f) {
+        dt *= squadSlow;
+    }
+    dt *= rt_perfect_rate(); // ...and a perfect dodge's slow motion, the same way
+
     rt_clock += dt;
+
+    if (squadSlow < 1.0f) {
+        rt_squad_slow_trace(squadSlow);
+    }
 
     if (isInCombat()) {
         rt_last_fight_clock = rt_clock; // the weapon amnesty runs from the last moment of a fight
@@ -20710,6 +25510,7 @@ void combat_rt_update(float dt)
     // Realtime's own: in Turn-based that rect belongs to vanilla's curtains and END buttons.
     if (realtime) {
         intface_rt_combat_box_tick(rt_engaged, dt);
+        intface_party_hp_tick(rt_engaged);
     }
 
     // Conversation just closed -> hold the NPCs for a beat (see rt_npc_hold_until). Detected as a
@@ -20787,6 +25588,10 @@ void combat_rt_update(float dt)
     // any more (a ladder, a flight of stairs). See rt_dude_pose_reconcile.
     rt_dude_pose_reconcile(dt);
 
+    // THE DODGE, ahead of the stick: a dodge asked for this frame takes the body before a walk does, and
+    // a running slide moves it (the stick waits while it runs).
+    rt_dodge_tick();
+
     combat_rt_poll_gamepad();
 
     // Open a queued tap-A world-loot target here (main-loop context). These just
@@ -20846,6 +25651,22 @@ void combat_rt_update(float dt)
             }
         }
         rt_script_ui_lock_tick();
+        // ⚠️ HE DOES NOT STAY ON THE GROUND OUT OF A FIGHT. The original gets him up as its fight ends (combat_over),
+        // realtime in rt_reaction_tick, which does not run here: a save realtime made while he lay knocked down, or a
+        // map left that way with the switch waiting, held him there until the next fight. (A map's load stands him
+        // up by itself and leaves the flag, which alone stops him just the same: only the flag goes then.) A knockout
+        // is not this: its own event wakes him.
+        if (rt_world_live() && !combat_rt_script_ui_locked() && !critter_is_dead(obj_dude) && anim_busy(obj_dude) == 0
+            && (obj_dude->data.critter.combat.results & (DAM_KNOCKED_DOWN | DAM_KNOCKED_OUT)) == DAM_KNOCKED_DOWN) {
+            int pose = FID_ANIM_TYPE(obj_dude->fid);
+            if (pose >= FIRST_KNOCKDOWN_AND_DEATH_ANIM && pose <= LAST_KNOCKDOWN_AND_DEATH_ANIM) {
+                rt_stand_up(obj_dude);
+            } else {
+                obj_dude->data.critter.combat.results &= ~(DAM_KNOCKED_DOWN | DAM_LOSE_TURN);
+                trace_event(TRACE_FLOW, "standup", "id=%d pid=%d on-his-feet anim=%d t=%.2f", obj_dude->id, obj_dude->pid,
+                    pose, rt_clock);
+            }
+        }
         // The un-stick below, between fights only: in one the original disables the bar for every turn
         // that is not his and for his own swings, and that is the rule, not a stuck lock.
         if (rt_world_live() && anim_busy_blocking(obj_dude) == 0 && !intface_is_enabled() && !combat_rt_script_ui_locked()) {
@@ -21121,6 +25942,8 @@ void combat_rt_update(float dt)
                 }
             }
             if (f->blastRadius > 0) {
+                // It goes off now: the pad feels it, harder the nearer the dude (MODS "Rumble", from Fallout 2).
+                gamepad_ui_rumble_blast(f->blastTile, f->ctd.attacker != NULL ? f->ctd.attacker->elevation : map_elevation);
                 rt_blast_filter(f);
                 heavyReaction = (f->ctd.defenderFlags & (DAM_DEAD | DAM_KNOCKED_DOWN | DAM_KNOCKED_OUT | DAM_ON_FIRE)) != 0;
             } else if (explosive) {
@@ -21130,6 +25953,11 @@ void combat_rt_update(float dt)
                 heavyReaction = (f->ctd.defenderFlags & (DAM_DEAD | DAM_KNOCKED_DOWN | DAM_KNOCKED_OUT | DAM_ON_FIRE)) != 0;
             } else if (f->flame) {
                 rt_flame_filter(f);
+                heavyReaction = (f->ctd.defenderFlags & (DAM_DEAD | DAM_KNOCKED_DOWN | DAM_KNOCKED_OUT | DAM_ON_FIRE)) != 0;
+            }
+            // ...and the dodge's i-frames on the dude, whatever the weapon, a blast too (rt_dodge_filter).
+            bool dodgedHit = rt_dodge_filter(f, attackType, thrown, explosive);
+            if (dodgedHit) {
                 heavyReaction = (f->ctd.defenderFlags & (DAM_DEAD | DAM_KNOCKED_DOWN | DAM_KNOCKED_OUT | DAM_ON_FIRE)) != 0;
             }
 
@@ -21201,7 +26029,8 @@ void combat_rt_update(float dt)
                     f->ctd.defender->id, f->ctd.defender->pid, f->attacker != NULL ? f->attacker->id : -1,
                     f->blastRadius, rt_clock);
             }
-            bool reactionRegistered = farMiss ? false : action_defender_reaction(&f->ctd);
+            // A blow the dodge made a miss plays no dodge of its own on him: he is dodging already.
+            bool reactionRegistered = (farMiss || dodgedHit) ? false : action_defender_reaction(&f->ctd);
 
             // ...and every critter the blow caught beside it (a burst's cone, a blast's ring), on
             // the same beat. They used to be registered at FIRE time, before anything was decided,
@@ -21309,6 +26138,9 @@ void combat_rt_update(float dt)
     rt_tracers_tick();
     // ...and the rings where the blasts will go off, after the commits above took the ones that went off.
     rt_blast_rings_tick();
+    // ...and the squad's focus (SQUAD ORDERS): over when its target died or left the floor, its chevron with it.
+    rt_focus_tick();
+    rt_squad_mark_tick();
 
     for (int i = 0; i < rt_actor_count; i++) {
         rt_update_actor(&rt_actors[i], dt);
@@ -21409,6 +26241,7 @@ void combat_rt_update(float dt)
         }
         if (!engaged) {
             rt_forget_fight_hurts();
+            rt_squad_fight_over(); // SQUAD COMMAND: a weapon pick hopeless in this fight is his pick again
         }
 
         if (engaged) {
@@ -21496,7 +26329,12 @@ void combat_rt_update(float dt)
     // behaviour closed it by forcing him onto the standing curve; this mode closes it by putting
     // him on the standing curve DIRECTLY while the latch is up, moving or not. The pool then always
     // climbs, the latch always clears, and the walk is a penalty rather than a trap.
-    bool dudeOnMovingCurve = (dudeWalking || dudeRunning)
+    // ⚠️ AND THE DODGE'S SLIDE IS MOVING (F2's review 2026-11-30). Its art is the duck (ANIM_DODGE_ANIM), neither a walk
+    // nor a run, so it read as standing: the fastest refill at contact and the Bonus Move reserve topping up, through
+    // two hexes in a quarter of a second -- every dodge near an enemy came back ~0.3 AP cheaper than its 2. The moving
+    // curve, then, and no reserve refill; but no walk or run drain either (below): its 2 AP are what the slide costs.
+    bool dudeDodging = dudeInFight && rt_dodge_owns_body();
+    bool dudeOnMovingCurve = (dudeWalking || dudeRunning || dudeDodging)
         && !(rt_move_blocked && rt_ap_empty_walks);
     float regenDt = dt * rt_proximity_regen_mult(dudeEnemyDist, dudeOnMovingCurve, true);
 
@@ -21515,7 +26353,7 @@ void combat_rt_update(float dt)
         rt_bonus_move_regen = 0.0f;
     } else {
         int bonusMoveBefore = rt_bonus_move_ap;
-        float bonusMoveDt = (dudeWalking || dudeRunning) ? 0.0f : regenDt;
+        float bonusMoveDt = (dudeWalking || dudeRunning || dudeDodging) ? 0.0f : regenDt;
         if (bonusMoveDt > 0.0f && rt_bonus_move_refill != RT_BONUS_MOVE_REFILL_FAST && bonusMoveMax > 0) {
             // A turn's worth (MODS "Bonus Move"): rt_regen_ap adds a point per regen interval of dt, so dt scaled by
             // reserve / pool brings the whole reserve back in the time the whole pool takes at the base rate -- the
@@ -22231,6 +27069,9 @@ bool combat_rt_fight_in_view()
 bool combat_rt_end_combat()
 {
     if (!rt_engaged) {
+        // No fight on, but the squad still stands down (review 2026-11-11): a focus nobody could get at yet keeps its
+        // chevron and sends them at it the moment they can. (Every companion's own focus too -- SQUAD COMMAND.)
+        rt_focus_clear_all("end-combat");
         return true;
     }
 
@@ -22245,7 +27086,11 @@ bool combat_rt_end_combat()
         // and the very next frame the IDLE branches ask their own question: a hostile engages the nearest of us it
         // SEES, a companion the nearest hostile it perceives (vanilla's wall-blind test, as before). With walls in
         // the hunters' sight those differ from rt_wants_to_stop below, and the fight closed and reopened at once.
+        // HOLD FIRE (SQUAD COMMAND): one holding its fire takes nobody up again, so it does not keep the fight on.
         if (a->friendly) {
+            if (rt_squad_holds_fire(npc)) {
+                continue;
+            }
             bool ranAway = (npc->data.critter.combat.maneuver & CRITTER_MANEUVER_DISENGAGING) != 0;
             Object* enemy = ranAway ? NULL : rt_nearest_hostile(npc);
             if (enemy != NULL && is_within_perception(npc, enemy)) {
@@ -22309,6 +27154,10 @@ bool combat_rt_end_combat()
         }
     }
     rt_forget_fight_hurts();
+    // The squad stands down with him (SQUAD ORDERS): a focus left standing would send the companions straight back
+    // at it and start the fight he just ended -- the squad's and every companion's own (SQUAD COMMAND).
+    rt_focus_clear_all("end-combat");
+    rt_squad_fight_over();
 
     rt_engaged = false;
     combat_state &= ~COMBAT_STATE_0x01;
@@ -22371,6 +27220,10 @@ void combat_rt_terminate_from_script()
     rt_player_intent_ttl = 0.0f;
     rt_script_end_rt_gate = true;
     rt_script_end_rt_until = rt_clock + RT_SCRIPT_END_RT_HOLD;
+    // ...and the squad's (SQUAD ORDERS): a focus left on Cameron would send the companions back at the one the
+    // script just made peaceful -- nor any companion's own (SQUAD COMMAND).
+    rt_focus_clear_all("script-end");
+    rt_squad_fight_over();
 
     trace_event(TRACE_FLOW, "end-combat", "script actors=%d t=%.2f", rt_actor_count, rt_clock);
 }
@@ -22523,7 +27376,9 @@ void combat_rt_notify_attack(Object* attacker, Object* defender)
     for (int i = 0; i < rt_actor_count; i++) {
         if (rt_actors[i].obj == attacker) {
             rt_actors[i].engine_target = defender;
-            if (rt_actors[i].state == RT_IDLE) {
+            // ...not for a companion told to hold its fire (SQUAD COMMAND): its own script's attack() at another
+            // critter is an attack too. (One at the dude, above, is no friend's any more and is not held.)
+            if (rt_actors[i].state == RT_IDLE && !(rt_actors[i].friendly && rt_squad_holds_fire(attacker))) {
                 rt_actors[i].target = defender;
                 rt_actors[i].state = RT_CHASE;
             }
@@ -22650,6 +27505,42 @@ void combat_rt_notify_critter_removed(Object* removed)
 
     // Drop combat_rt's own cached pointers.
     rt_tb_cands_forget(removed);
+    if (rt_squad_focus == removed) {
+        rt_focus_clear("gone"); // the chevron is erased by its tick, from its own tile and offset
+    }
+    // SQUAD COMMAND: a companion's own focus on it, the companion's own orders if it is the one going, its chevron,
+    // the mode's own pointers (combat_rt_set_squad_mode_hooks) and the cursor's reach answer.
+    for (int i = 0; i < rt_squad_order_count;) {
+        RtSquadOrder* o = &rt_squad_orders[i];
+        if (o->focus == removed) {
+            rt_focus_own_clear(o, "gone");
+        }
+        if (o->fireRefused == removed) {
+            o->fireRefused = NULL;
+        }
+        if (o->obj == removed) {
+            rt_squad_post_end(o, "gone");
+            rt_squad_heal_end(o, "gone");
+            rt_focus_own_clear(o, "companion-gone");
+            rt_squad_orders[i] = rt_squad_orders[--rt_squad_order_count];
+            continue;
+        }
+        i++;
+    }
+    rt_squad_mark_forget(removed);
+    if (rt_squad_reach_who == removed) {
+        rt_squad_reach_who = NULL;
+        rt_squad_reach_tile = -1;
+    }
+    if (rt_squad_slow_probe == removed) {
+        rt_squad_slow_probe = NULL;
+    }
+    if (rt_squad_forget_fn != NULL) {
+        rt_squad_forget_fn(removed);
+    }
+    if (rt_squad_last_speaker == removed) {
+        rt_squad_last_speaker = NULL;
+    }
     if (rt_lock_target == removed) {
         rt_lock_target = NULL;
     }
@@ -23172,7 +28063,10 @@ bool combat_rt_critter_fighting(Object* critter)
     }
     for (int i = 0; i < rt_actor_count; i++) {
         if (rt_actors[i].obj == critter) {
-            return rt_actors[i].state != RT_IDLE || rt_actors[i].hostile;
+            // ...and a companion on HOLD (SQUAD ORDERS) with nothing to fight just now: its party script's heartbeat --
+            // which on an encounter map runs through a fight, scripts.cc -- would walk it to the dude it was told to
+            // stay away from (vanilla ran no critter_p_proc during combat at all).
+            return rt_actors[i].state != RT_IDLE || rt_actors[i].hostile || rt_actors[i].party_dist == RT_DIST_STAY;
         }
     }
     return false;
@@ -23254,6 +28148,16 @@ void combat_rt_set_npc_slide(bool enabled)
 bool combat_rt_get_npc_slide()
 {
     return rt_npc_slide;
+}
+
+void combat_rt_set_rt_reload(bool enabled)
+{
+    rt_rt_reload = enabled;
+}
+
+bool combat_rt_get_rt_reload()
+{
+    return rt_rt_reload;
 }
 
 void combat_rt_set_look_around(bool enabled)

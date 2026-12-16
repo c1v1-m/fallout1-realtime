@@ -1,7 +1,7 @@
 # The MODS row "Name the action" (from Fallout 2 Realtime 2026-11-07): the pause menu, PREFERENCES, X for MODS,
 # then up onto Combat (row 0; MODS opens on Travel speed under it since 2026-11-26) and four rows from the top (the
 # list wraps) onto it. Shot Off, RB, shot On, LB back to Off, B out of all three.
-# 26 rows at 480 lines since Blast ring (2026-11-10): every row must still fit, the help band below them.
+# 29 rows at 480 lines: every row must still fit, the help band below them.
 name screen-mods-word
 map DESERT1.MAP
 seed 1
@@ -33,4 +33,7 @@ tap 12700 B
 tap 13900 B
 note 15500 the world should be back
 
+expect \[FLOW/mods-row\] row=Name the action value=On
+expect \[FLOW/mods-row\] row=Name the action value=Off
+expect-count 2 \[FLOW/mods-row\]
 expect \[FLOW/autotest\] end why=time .* modal=-1

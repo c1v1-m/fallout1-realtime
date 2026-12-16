@@ -124,6 +124,8 @@ target_sources(${EXECUTABLE_NAME} PUBLIC
     "src/game/gamepad_ui.h"
     "src/game/fp_view.cc"
     "src/game/fp_view.h"
+    "src/game/fight_hud.cc"
+    "src/game/fight_hud.h"
     "src/game/interact_prompt.cc"
     "src/game/interact_prompt.h"
     "src/game/radial_wheel.cc"
@@ -167,6 +169,11 @@ target_sources(${EXECUTABLE_NAME} PUBLIC
     "src/game/map.h"
     "src/game/message.cc"
     "src/game/message.h"
+    "src/game/death_rewind.cc"
+    "src/game/mods_clip.cc"
+    "src/game/mods_clip.h"
+    "src/game/mods_clip_data.h"
+    "src/game/death_rewind.h"
     "src/game/mods_page.cc"
     "src/game/mods_page.h"
     "src/game/moviefx.cc"
@@ -456,6 +463,9 @@ target_link_libraries(${EXECUTABLE_NAME} adecode::adecode)
 
 add_subdirectory("third_party/fpattern")
 target_link_libraries(${EXECUTABLE_NAME} fpattern::fpattern)
+
+add_subdirectory("third_party/brotli")
+target_link_libraries(${EXECUTABLE_NAME} brotli::dec)
 
 target_link_libraries(${EXECUTABLE_NAME} ${SDL2_LIBRARIES})
 target_include_directories(${EXECUTABLE_NAME} PRIVATE ${SDL2_INCLUDE_DIRS})

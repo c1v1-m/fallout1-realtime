@@ -609,6 +609,8 @@ static void op_move_to(Program* program)
             }
 
             Rect rect;
+            int oldTile = object->tile;
+            int oldElevation = object->elevation;
             newTile = obj_move_to_tile(object, tile, elevation, &rect);
             if (newTile != -1) {
                 tile_set_center(object->tile, TILE_SET_CENTER_REFRESH_WINDOW);
@@ -620,6 +622,11 @@ static void op_move_to(Program* program)
 
             if (tileBlockingEnabled) {
                 tile_enable_scroll_blocking();
+            }
+
+            // Realtime: put down elsewhere, a dodge he was in ends there (it would slide on from the new spot).
+            if (newTile != -1 && (object->tile != oldTile || object->elevation != oldElevation)) {
+                combat_rt_dude_teleported();
             }
         } else {
             Rect before;

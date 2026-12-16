@@ -1,0 +1,34 @@
+# B PUTS A DRAWN GRENADE AWAY, THE DODGE'S B TOO (from Fallout 2 Realtime's review 2026-11-30; F1 port 2026-12-02). B
+# is cancel everywhere on the pad: with a quick-slot throwable drawn (LB held) it puts it back. Pressed with the stick
+# pushed in a fight it is also the dodge -- and the dodge used to leave the grenade drawn, so letting go of LB then
+# THREW it (two hexes from his feet, for a player who had changed his mind on the move). Now he steps aside AND it goes
+# back; the LB release throws nothing.
+# `screen` = the presented frame:   1 mid-dodge   2 after it, the old weapon back
+name dodge-grenade-b
+map DESERT1.MAP
+seed 1
+duration 7
+dude tile 20100 rot 2
+dude stat ST 6
+dude stat PE 8
+dude hp 300
+dude item 25 2
+dude quickslot lb 25
+
+spawn 16777291 23300 rot 5 wield 4 hostile hp 400
+
+# LB down: the grenade is drawn (and held); walk right; B to put it away (and dodge); LB let go
+pad 1500 LB 1
+axis 2500 LX 32767
+tap 2600 B
+axis 2700 LX 0
+screen +20
+pad 3600 LB 0
+screen 4200
+note 6000 end
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 .*cost=2
+expect \[INPUT/quick-draw-cancel\] stage=drawn
+expect \[ACTION/quick-restore\]
+expect-not \[ACTION/quick-throw\]

@@ -18,6 +18,10 @@ namespace fallout {
 // Modal: runs its own input loop and returns when the player closes it.
 void mods_page();
 
+// The pause menu's X (his "Ano, přidej" 2026-12-02): MODS "Combat"'s other value, set and written to the cfg at
+// once. The game switches as soon as no fight is on. Returns the value now chosen: 1 Realtime, 0 Turn-based.
+int mods_toggle_combat_mode(const char* by);
+
 } // namespace fallout
 
 #endif /* FALLOUT_GAME_MODS_PAGE_H_ */

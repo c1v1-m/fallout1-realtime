@@ -12,6 +12,7 @@
 #include "game/critter.h"
 #include "game/display.h"
 #include "game/elevator.h"
+#include "game/fight_hud.h"
 #include "game/game.h"
 #include "game/game_trace.h"
 #include "game/gconfig.h"
@@ -1466,6 +1467,9 @@ static CriticalHitDescription pc_crit_succ_eff[HIT_LOCATION_COUNT][CRTICIAL_EFFE
 // 0x504B38
 static int combat_end_due_to_load = 0;
 
+// How many combat() original loops are on the stack (0 or 1): combat_over_from_load leaves its message to one only.
+static int combat_tb_loop_depth = 0;
+
 // 0x517F9C
 static bool combat_cleanup_enabled = false;
 
@@ -1948,7 +1952,18 @@ void combat_over_from_load()
 {
     combat_over();
     combat_state = 0;
-    combat_end_due_to_load = 1;
+
+    // The flag is a message to the original fight loop the load interrupts: combat_input reads it when the load
+    // returns, and the end of combat() clears it. With no such loop on the stack nobody would ever read it (MODS
+    // "Combat": a REALTIME fight's warm bit makes isInCombat() true here, and combat() never loops in Realtime),
+    // so it stayed set, and the first original fight after a switch to Turn-based ended the dude's first turn at
+    // once as if a load had ended it -- no combat_over, the game left "in combat" with no loop (Fallout 2's
+    // review 2026-11-30). combat_tb_loop_depth is combat()'s own scope marker: above 0 exactly while it loops.
+    bool loop = combat_tb_loop_depth > 0;
+    if (loop) {
+        combat_end_due_to_load = 1;
+    }
+    trace_event(TRACE_FLOW, "combat-over-load", "loop=%d", loop ? 1 : 0);
 }
 
 // Give exp for destroying critter.
@@ -2415,6 +2430,29 @@ Object* combat_tb_foe_fighting_on()
     return NULL;
 }
 
+// See combat.h.
+int combat_tb_order(Object** out, int max)
+{
+    if (combat_list == NULL || list_com <= 0) {
+        return 0;
+    }
+    int at = 0;
+    for (int index = 0; index < list_com; index++) {
+        if (combat_list[index] == combat_turn_obj) {
+            at = index;
+            break;
+        }
+    }
+    int count = 0;
+    for (int k = 0; k < list_com && count < max; k++) {
+        Object* critter = combat_list[(at + k) % list_com];
+        if (critter != NULL && (critter->data.critter.combat.results & DAM_DEAD) == 0) {
+            out[count++] = critter;
+        }
+    }
+    return count;
+}
+
 // The Turn-based fight's round (MODS "Combat"), 1 from combat(), for its trace lines.
 static int combat_tb_round = 0;
 
@@ -2639,6 +2677,7 @@ void combat(STRUCT_664980* attack)
         || (attack->defender == NULL || attack->defender->elevation == map_elevation)) {
         int v3 = combat_state & 0x01;
 
+        combat_tb_loop_depth++;
         combat_tb_round = 1;
 
         combat_begin(NULL);
@@ -2714,11 +2753,12 @@ void combat(STRUCT_664980* attack)
 
         // [COMBAT/tb-end]: why the original fight is over -- read before the bookkeeping below resets it.
         if (combat_rt_turn_based()) {
+            // The load first: a load empties the lists, so the loop runs out through its round end too.
             const char* why;
-            if (tbRoundDone) {
-                why = "should-end";
-            } else if (combat_end_due_to_load) {
+            if (combat_end_due_to_load) {
                 why = "load";
+            } else if (tbRoundDone) {
+                why = "should-end";
             } else if ((obj_dude->data.critter.combat.results & DAM_DEAD) != 0) {
                 why = "dude-dead";
             } else if (combat_ending_guy != NULL) {
@@ -2746,6 +2786,7 @@ void combat(STRUCT_664980* attack)
         }
 
         combat_end_due_to_load = 0;
+        combat_tb_loop_depth--;
 
         if (game_user_wants_to_quit == 1) {
             game_user_wants_to_quit = 0;
@@ -3866,6 +3907,7 @@ static void trace_hit(Attack* attack, Object* victim, int damage, bool hit, bool
     if (victim == NULL || FID_TYPE(victim->fid) != OBJ_TYPE_CRITTER) {
         return;
     }
+    fight_hud_note_hit(victim, damage, hit, crit); // MODS "Hit numbers"
     Object* attacker = attack->attacker;
     bool attackerIsCritter = attacker != NULL && FID_TYPE(attacker->fid) == OBJ_TYPE_CRITTER;
     trace_event(TRACE_COMBAT, "hit", "att=%d attPid=%d def=%d defPid=%d hit=%d crit=%d dmg=%d hp=%d dist=%d mode=%d loc=%d extra=%d oops=%d",
@@ -4088,6 +4130,8 @@ static void damage_object(Object* obj, int damage, bool animated, bool a4, Objec
 
     if (obj == obj_dude) {
         intface_update_hit_points(animated);
+        // The pad feels the blow, harder the bigger a share of his hit points it took (MODS "Rumble", from Fallout 2).
+        gamepad_ui_rumble_hit(damage);
     }
 
     obj->data.critter.combat.damageLastTurn += damage;

@@ -26,6 +26,7 @@
 #include "game/editor.h"
 #include "game/gsound.h"
 #include "game/intface.h"
+#include "game/inventry.h"
 #include "game/game_trace.h"
 #include "game/loadsave.h"
 #include "game/item.h"
@@ -127,6 +128,7 @@ static int RegTMAPsels(int win, int city);
 static void UnregTMAPsels(int count);
 static void DrawTMAPsels(int win, int city);
 static void CalcTimeAdder();
+static bool wm_encounter_go();
 static void BlackOut();
 
 // 0x4A9330
@@ -2035,6 +2037,12 @@ int world_map(WorldMapContext ctx)
                         random_enc_chance = roll_random(1, 6);
                         random_enc_chance += roll_random(1, 6);
                         random_enc_chance += roll_random(1, 6);
+                        // Test hook (cfg wm_force_encounter 1): every roll outside a town meets something.
+                        int wmForceEncounter = 0;
+                        config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "wm_force_encounter", &wmForceEncounter);
+                        if (wmForceEncounter != 0 && InCity(world_xpos, world_ypos) == -1) {
+                            random_enc_chance = 0;
+                        }
                         if (InCity(world_xpos, world_ypos) == -1) {
                             switch (WorldEcountChanceTable[world_ypos / 50][world_xpos / 50]) {
                             case 0:
@@ -2087,6 +2095,10 @@ int world_map(WorldMapContext ctx)
                                         special_enc_num = v109 + 1;
                                     }
                                 }
+                            }
+
+                            if (special_enc_num == 0 && !wm_encounter_go()) {
+                                is_entering_random_encounter = 0;
                             }
                         }
                     }
@@ -4402,6 +4414,65 @@ static void CalcTimeAdder()
 int xlate_mapidx_to_town(int map_idx)
 {
     return map_idx >= 0 && map_idx < MAP_COUNT ? xlate_town_table[map_idx] : -1;
+}
+
+// MODS "Spot encounters", read from the cfg the first time it is wanted. Default ON (his pick, 2026-12-15).
+static int wm_spot_encounters = -1;
+
+bool worldmap_get_spot_encounters()
+{
+    if (wm_spot_encounters == -1) {
+        int v = 1;
+        config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "spot_encounters", &v);
+        wm_spot_encounters = v != 0 ? 1 : 0;
+    }
+    return wm_spot_encounters != 0;
+}
+
+void worldmap_set_spot_encounters(bool on)
+{
+    wm_spot_encounters = on ? 1 : 0;
+}
+
+// Fallout 2's encounter check, on an ordinary random encounter just rolled (2026-12-15, his ZmH ho jako na F2):
+// Outdoorsman (+20 with a motion sensor in his hands, at most 95) against d100. Spotted: XP for it (100 - skill), and a
+// yes/no box -- No walks on. Not spotted: in he goes, as before. The special encounters are never asked: each comes
+// once, and its bit is spent the moment it is rolled. False = he chose to walk on.
+static bool wm_encounter_go()
+{
+    if (!worldmap_get_spot_encounters()) {
+        return true;
+    }
+    int outdoorsman = skill_level(obj_dude, SKILL_OUTDOORSMAN);
+    Object* scanner = inven_pid_is_carried_ptr(obj_dude, PROTO_ID_MOTION_SENSOR);
+    if (scanner != NULL) {
+        outdoorsman += 20;
+    }
+    if (outdoorsman > 95) {
+        outdoorsman = 95;
+    }
+    int roll = roll_random(1, 100);
+    bool spotted = roll < outdoorsman;
+    trace_event(TRACE_FLOW, "wm-encounter-spot", "outdoorsman=%d sensor=%d roll=%d spotted=%d pos=%d,%d", outdoorsman,
+        scanner != NULL ? 1 : 0, roll, spotted ? 1 : 0, world_xpos, world_ypos);
+    if (!spotted) {
+        return true;
+    }
+    int xp = 100 - outdoorsman;
+    if (xp > 0) {
+        stat_pc_add_experience(xp);
+        char line[80]; // display_print writes into its text: never a literal
+        snprintf(line, sizeof(line), "Encounter spotted: %d experience.", xp);
+        display_print(line);
+    }
+    char bodyText[64];
+    strcpy(bodyText, "Something is ahead. Go and look?");
+    const char* body[1] = { bodyText };
+    bool go = dialog_out("Encounter", body, 1, 169, 116, colorTable[32328], NULL, colorTable[32328],
+                  DIALOG_BOX_LARGE | DIALOG_BOX_YES_NO)
+        != 0;
+    trace_event(TRACE_FLOW, "wm-encounter-spot", "answer=%s xp=%d", go ? "go" : "walk-on", xp);
+    return go;
 }
 
 // 0x4AEB68

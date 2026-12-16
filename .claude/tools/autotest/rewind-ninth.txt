@@ -1,0 +1,19 @@
+# Any other death is a death, and nothing is recorded for it.
+name rewind-ninth
+map DESERT1.MAP
+loadslot 1
+seed 1
+duration 20
+cfg wild_wasteland 1
+cfg wild_wasteland_deaths 8
+dude curhp 2
+spawn 16777291 26275 rot 1 wield 8 item 29 4
+spawn 16777291 25275 rot 2 wield 8 item 29 4
+axis 600 LX -20000
+axis 1900 LX 0
+axis 2100 LX 20000
+axis 3000 LX 0
+hostile 4000 16777291
+
+expect rewind-death\] slot=1 deaths=9 frames=0 play=0
+expect end why=dude-dead

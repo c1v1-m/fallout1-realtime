@@ -1,0 +1,45 @@
+# THE COMBAT MODE CHOSEN WHILE HE LIES KNOCKED DOWN (the pause menu's X; a trap, a blast, a fight just over). Only
+# realtime's reaction pass gets a body up again, so the switch to Turn-based waits until he stands: taken at once he lay
+# there until the next fight, and his dodge was refused for as long (found 2026-12-14, one build with the dodge). The
+# knockdown is the test one (`sethp ... knock`), no fight is on, the run starts in Realtime (the run folder's cfg).
+#   1 START while he lies there, X (Turn-based), B: he gets up, and then the mode changes
+#   2 in Turn-based: the stick walks him and B dodges, free
+# ⚠️ X writes fallout.cfg (realtime_combat 0): a runner that puts the cfg back, as for tb-pause-switch.
+# `screen` = the presented frame:   1 on the ground after the menu   2 on his feet, mid-dodge in Turn-based
+name tb-switch-down
+map DESERT1.MAP
+seed 1
+duration 20
+dude tile 20100 rot 2
+dude hp 300
+
+sethp 16777216 100 1.5 knock
+open 3000 options
+tap +700 X
+tap +600 B
+screen +500
+
+axis 11000 LX 32767
+axis +700 LX 0
+axis +800 LX -32767
+tap +60 B
+axis +100 LX 0
+screen +20
+note +2000 end
+
+expect autotest\] start combat=rt
+expect \[FLOW/test-knockdown\] id=18000
+expect \[FLOW/pause-combat\] value=turn-based by=pause-x
+# up first (realtime's own pass), then the mode
+expect \[COMBAT/react\] pid=16777216 id=18000 prone->standing
+expect \[COMBAT/react\] pid=16777216 id=18000 standing->none
+expect \[FLOW/combat-switch\] to=turn-based
+expect \[STATE/msg\] Turn-based combat\.
+expect \[INPUT/stick\] ang=0 .*blocked=0
+expect-count >=2 \[FLOW/fm-spatial\] tile=\d+ t=
+expect \[ACTION/dodge\] n=1 ang=180 .*cost=0
+expect \[ACTION/dodge-end\] n=1 why=done moved=2\.00
+expect-not \[ACTION/dodge-refused\]
+expect-not \[COMBAT/tb-begin\]
+expect-count 2 autotest\] screen t=
+expect \[FLOW/autotest\] end why=time .* modal=-1

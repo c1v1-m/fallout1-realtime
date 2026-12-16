@@ -1,0 +1,45 @@
+# TURN-BASED: THE CURSOR LOOKS FURTHER AT THE SCREEN'S EDGE, AND THE VIEW COMES BACK (2026-12-14). The stick held
+# right runs the pointer to the edge and scrolls the view, as the original's edge does; let go, it stands still,
+# parked on the edge (his „ta sračka mě tahá kameru“); a step on the left stick puts the cursor away and the view
+# is his again. LT then locks the raider, and the right stick is the lock's: no cursor.
+#   1 scrolled right   2 the same a second later   3 back on him after the step   4 LT's lock
+name tb-pad-cursor-look
+map DESERT1.MAP
+seed 1
+duration 80
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 10
+dude stat PE 1
+dude hp 300
+dude skill small_guns 150
+dude wield 8
+dude item 29 24
+
+spawn 16777291 20900 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 push-to-the-edge
+axis +200 RX 32767
+axis +2600 RX 0
+screen +300
+screen +1200
+axis +200 LX -32767
+axis +250 LX 0
+wait +400 ready 8000
+screen +1500
+axis +200 LT 32767
+axis +500 RX 20000
+axis +300 RX 0
+screen +300
+axis +100 LT -32768
+note +500 end
+
+expect autotest\] start .*combat=tb
+expect \[INPUT/tb-pad\] cursor -> on .*why=stick
+expect \[INPUT/tb-pad\] cursor -> off .*why=walk
+expect \[INPUT/tb-pad\] LT -> lock target=\d+ pid=16777291 ok=1
+expect-count 1 \[INPUT/tb-pad\] cursor -> on
+expect-count 4 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout
+expect-not \[COMBAT/tb-attack\] who=DUDE

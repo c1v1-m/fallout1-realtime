@@ -1,4 +1,6 @@
 #include "game/intface.h"
+#include "game/perk.h"
+#include "game/party.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1340,12 +1342,14 @@ static bool heal_slot_on_box = false;
 static int lb_slot_pid = -2;
 static int lb_slot_count = -1;
 static int lb_slot_armed = -1;
+static unsigned int party_hp_key = 0; // what the companions' rows show now (0 = nothing / never drawn)
 
 void intface_invalidate_heal_slot()
 {
     heal_slot_pid = -2;
     heal_slot_count = -1;
     lb_slot_pid = -2; // the left strip is repainted by the same full redraws
+    party_hp_key = 0; // ...and so are the companions' rows above it
     lb_slot_count = -1;
     lb_slot_armed = -1;
 }
@@ -1383,6 +1387,126 @@ static void intface_slot_hide(bool leftStrip, unsigned char* dest, int pitch, in
 // which became the RB quick slot. It lives in the strip LEFT of the bar, in a column hugging the bar
 // the way the heal slot's does on the right, and wears the same end-turn-box frame. A drawn item
 // (held, waiting for the release) gets its label in red. Keyboard: T.
+// --- COMPANIONS' HP (2026-12-16, a PROPOSAL: his 10 mi uka~ návrh) ----------------------------------------
+//
+// In a fight, every companion short of full health gets a row above the LB quick slot in the left strip: its name and
+// "HP/max", the number coloured as the hit numbers are (white, yellow, orange, red as it drops). At most four rows;
+// none at full health and none outside a fight, so the strip's art shows again. ONLY WITH THE AWARENESS PERK (his use 10
+// for awareness perk only, 2026-12-16): the perk that already shows hit points on a look now shows the companions' here.
+#define PARTY_HP_MAX 4
+void intface_party_hp_tick(bool engaged)
+{
+    if (interfaceWindow == -1 || sideArtLeftWindow == -1) {
+        return;
+    }
+    int on = obj_dude != NULL && perk_level(PERK_AWARENESS) > 0 ? 1 : 0;
+
+    Object* rows[PARTY_HP_MAX];
+    int count = 0;
+    unsigned int key = 0;
+    if (on && engaged && obj_dude != NULL) {
+        Object* all[20];
+        int n = partyMemberCompanions(all, 20);
+        for (int i = 0; i < n && count < PARTY_HP_MAX; i++) {
+            Object* c = all[i];
+            if (FID_TYPE(c->fid) != OBJ_TYPE_CRITTER || critter_is_dead(c) || (c->flags & OBJECT_HIDDEN) != 0
+                || c->elevation != obj_dude->elevation) {
+                continue;
+            }
+            int hp = critter_get_hits(c);
+            int maxHp = stat_level(c, STAT_MAXIMUM_HIT_POINTS);
+            if (hp >= maxHp) {
+                continue;
+            }
+            rows[count++] = c;
+            key = key * 31u + (unsigned int)c->id * 7u + (unsigned int)hp * 131u + (unsigned int)maxHp;
+        }
+        if (count > 0) {
+            key = key * 31u + (unsigned int)count + 1u;
+        }
+    }
+    if (key == party_hp_key) {
+        return;
+    }
+    party_hp_key = key;
+
+    unsigned char* buffer = win_get_buf(sideArtLeftWindow);
+    int stripW = (screenGetWidth() - INTERFACE_BAR_WIDTH) / 2;
+    if (buffer == NULL || stripW < HEAL_SLOT_W + 4) {
+        return;
+    }
+    const int columnW = 78 < stripW - 4 ? 78 : stripW - 4;
+    int columnX = stripW - 4 - columnW;
+    if (columnX < 0) {
+        columnX = 0;
+    }
+    const int areaY = 1;
+    const int areaH = HEAL_SLOT_Y - 2;
+
+    // The strip's own art back under the whole area first.
+    unsigned char* strip = (unsigned char*)mem_malloc(stripW * INTERFACE_BAR_HEIGHT);
+    if (strip != NULL) {
+        memset(strip, colorTable[0], stripW * INTERFACE_BAR_HEIGHT);
+        Art* art = load_frame("art\\intrface\\HR_IFACELFT1.FRM");
+        if (art != NULL) {
+            intface_side_art_paint(art, true, strip, stripW, stripW);
+            mem_free(art);
+        }
+        buf_to_buf(strip + stripW * areaY + columnX, columnW, areaH, stripW, buffer + stripW * areaY + columnX, stripW);
+        mem_free(strip);
+    }
+
+    if (count > 0) {
+        int oldFont = text_curr();
+        text_font(101);
+        int lineH = text_height();
+        int rowH = lineH + 3;
+        // Stacked from the slot upward, so one row sits right on the slot and more grow toward the top.
+        int y = HEAL_SLOT_Y - 1 - rowH * count;
+        if (y < areaY) {
+            y = areaY;
+        }
+        for (int i = 0; i < count; i++, y += rowH) {
+            Object* c = rows[i];
+            int hp = critter_get_hits(c);
+            int maxHp = stat_level(c, STAT_MAXIMUM_HIT_POINTS);
+            unsigned char* row = buffer + stripW * y + columnX;
+            // The old aimed-part readout's plate: black, a 1-px dark rim.
+            buf_fill(row, columnW, rowH, stripW, colorTable[(6 << 10) | (6 << 5) | 6]);
+            buf_fill(row + stripW + 1, columnW - 2, rowH - 2, stripW, colorTable[0]);
+
+            char num[24];
+            snprintf(num, sizeof(num), "%d/%d", hp < 0 ? 0 : hp, maxHp);
+            int share = maxHp > 0 ? hp * 100 / maxHp : 0;
+            int numColor;
+            if (share >= 75) {
+                numColor = colorTable[(31 << 10) | (31 << 5) | 31];
+            } else if (share >= 50) {
+                numColor = colorTable[(31 << 10) | (29 << 5) | 8];
+            } else if (share >= 25) {
+                numColor = colorTable[(31 << 10) | (18 << 5) | 2];
+            } else {
+                numColor = colorTable[(31 << 10) | (4 << 5) | 2];
+            }
+            int numW = text_width(num);
+            text_to_buf(row + stripW * 2 + columnW - 3 - numW, num, numW + 1, stripW, numColor);
+
+            char name[40];
+            snprintf(name, sizeof(name), "%s", critter_name(c));
+            int nameRoom = columnW - 3 - numW - 3 - 3;
+            while (name[0] != '\0' && text_width(name) > nameRoom) {
+                name[strlen(name) - 1] = '\0';
+            }
+            text_to_buf(row + stripW * 2 + 3, name, nameRoom, stripW, colorTable[992]);
+        }
+        text_font(oldFont);
+    }
+    trace_event(TRACE_FLOW, "party-hp-rows", "rows=%d engaged=%d on=%d", count, engaged ? 1 : 0, on);
+
+    Rect area = { columnX, areaY, columnX + columnW - 1, areaY + areaH - 1 };
+    win_draw_rect(sideArtLeftWindow, &area);
+}
+
 void intface_update_quick_slot_lb(Object* item, int count, bool armed)
 {
     // The pad's world, in both combat modes (MODS "Combat").
@@ -2377,6 +2501,9 @@ void intface_rt_combat_box_tick(bool engaged, float dt)
 void intface_rt_combat_box_reset()
 {
     bool painted = rt_box_frame != 0 || rt_box_lit;
+    if (painted) {
+        trace_event(TRACE_FLOW, "combat-box", "shut at once frame=%d lit=%d", rt_box_frame, rt_box_lit ? 1 : 0);
+    }
 
     rt_box_frame = 0;
     rt_box_dir = 0;

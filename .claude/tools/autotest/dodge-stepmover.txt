@@ -1,0 +1,32 @@
+# THE DODGE WITH FREE MOVEMENT OFF (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02; MODS "Free movement" Off =
+# the step mover): the same quickstep, moved by free movement's own crossing core all the same; when the slide is over
+# dude_stand puts him on his tile's centre, where the step mover's next walk starts from. Then he walks off on the
+# stick, a tile at a time. `screen` = the presented frame:
+#   1 mid-dodge   2 after it (on the tile's centre)   3 walking off with the step mover
+name dodge-stepmover
+map DESERT1.MAP
+seed 1
+duration 7
+cfg free_move 0
+dude tile 20100 rot 2
+dude hp 300
+
+spawn 16777291 23700 rot 5 wield 4 hostile
+
+axis 2000 LX 32767
+tap +40 B
+axis +60 LX 0
+screen +40
+screen +500
+# the step mover walks him back left
+axis 3200 LX -32767
+screen +450
+axis +300 LX 0
+note +1000 end
+
+# the checks (run.js)
+expect \[FLOW/autotest\] cfg free_move=0 now=0
+expect \[ACTION/dodge\] n=1 .*free=0
+expect \[ACTION/dodge-end\] n=1 why=done moved=2\.00 dist=2 .* x=0 y=0
+expect \[INPUT/stick\] .*free=0
+expect-not \[WARN/(seg-fail|move-unstick|fm-unstick)\]

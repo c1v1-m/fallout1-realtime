@@ -1,0 +1,73 @@
+# TURN-BASED: THE DODGE BELONGS TO THE WORLD, AND A FIGHT THAT OPENS IN THE MIDDLE OF ONE ENDS IT (MODS "Combat"
+# Turn-based with MODS "Dodge" on, one build since 2026-12-14). Out of a fight the world is the same one in both modes:
+# B with the left stick pushed is the quickstep of two hexes, free (dodge 1). A knife raider far south turns on him ~80
+# ms into dodge 2 (`hostile`, a script's attack()): the original fight opens there and then, the slide ends with it
+# (dodge-end why=tb) and he stands on his hex's centre -- at=0,0 on every `wait` of the fight, nothing of the slide goes
+# on in it or after it. He sneaks, so the raider never perceives him and the Right hold is END COMBAT; out of the fight
+# again dodge 3 is whole: two hexes, free.
+# `screen` = the presented frame:
+#   1 mid-dodge out of a fight   2 his turn of the fight that cut dodge 2, standing on his hex   3 mid-dodge after it
+name tb-dodge-walk
+map DESERT1.MAP
+seed 1
+duration 45
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude skill sneak 300
+dude sneak
+
+# a knife raider far south, nobody's enemy yet
+spawn 16777291 27100 rot 5 wield 4
+
+# dodge 1: to the right
+axis 2000 LX 32767
+tap +60 B
+axis +100 LX 0
+screen +20
+
+# dodge 2: to the left, and the fight in the middle of it
+axis 4000 LX -32767
+tap +60 B 60
+axis +40 LX 0
+hostile +40 16777291
+wait +0 turn 30000
+note +300 his-turn
+screen +200
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+wait +0 peace 15000
+
+# dodge 3: after the fight, to the right
+axis +2500 LX 32767
+tap +60 B
+axis +100 LX 0
+screen +20
+note +2500 end
+
+expect autotest\] start .*combat=tb
+expect-count 3 \[INPUT/dodge-press\] .*src=pad
+expect \[ACTION/dodge\] n=1 ang=0 .*cost=0 .*src=pad
+expect \[ACTION/dodge-end\] n=1 why=done moved=2\.00 dist=2
+expect \[ACTION/dodge\] n=2 ang=180 .*cost=0
+expect autotest\] tb-request atk=\d+ atkPid=16777291 def=\d+ engaging=1 why=hostile-step
+expect \[COMBAT/tb-begin\] resume=0 atk=\d+ atkPid=16777291
+# the cut: the hex's centre, the stand, nothing busy
+expect \[COMBAT/tb-begin-dude\] .*to=0,0
+expect \[ACTION/dodge-end\] n=2 why=tb moved=\d\.\d\d tile=\d+ elev=0 x=0 y=0 now=0 busy=0
+expect-count 1 \[ACTION/dodge-end\] n=2
+# the fight: on that centre, no step of his
+expect autotest\] waited for=turn .*ap=8 free=0 .*at=0,0
+expect-not autotest\] waited for=(turn|ready|peace) .*at=(?!0,0)
+expect-not \[ACTION/tb-step\]
+expect \[COMBAT/tb-end\] why=end-combat
+# after it: a whole dodge again
+expect \[ACTION/dodge\] n=3 ang=0 .*cost=0
+expect \[ACTION/dodge-end\] n=3 why=done moved=2\.00 dist=2
+expect-not \[ACTION/dodge-refused\]
+expect-count 1 \[COMBAT/tb-begin\]
+expect-count 3 autotest\] screen t=
+expect-not \[WARN/(fm-unstick|move-unstick|seg-fail)
+expect-not WARN/autotest\] wait-timeout

@@ -27,6 +27,10 @@ int fp_view_mode();
 bool fp_view_steer(float* x, float* y, float dt);
 // Through his eyes the right stick looks (fp_view_steer): the pad's other uses of it stand aside.
 bool fp_view_owns_right_stick();
+// Through his eyes: the screen direction (length 1) a push of the left stick x / y walks him -- fp_view_steer's
+// walk alone, with nothing turned or stamped -- written into x / y, true. False, x / y untouched, when the view is
+// not his to steer or the stick rests. The dodge's direction (combat_rt).
+bool fp_view_walk_dir(float* x, float* y);
 
 // The 3D editor (Shift+F8, from Diablo's camera): while it is on the game stands still and every key
 // and the mouse are the editor's (fp_view_edit_input, from the main loop). fp_view_editing only asks

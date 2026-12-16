@@ -1,0 +1,38 @@
+# A DODGE THAT CARRIES HIM INTO AN ELEVATOR ENDS WITH THE RIDE (review of the F1 port 2026-12-04). An elevator to
+# another floor of the SAME map loads nothing (scripts.cc scripts_check_state: register_clear and obj_attempt_placement),
+# so nothing of a map change ended the slide: it went on from the tile he arrived on -- the rest of its two hexes on the
+# new floor, its i-frames and the spatial scripts on its way with it (dude-tile 14920->14919, a 2nd fm-spatial there).
+# combat_rt_dude_teleported ends it now, its pose too, and he stands on the arrival tile. Mariposa's Stronghold elevator
+# (elev4.int, a spatial on tile 14520, as mb-elev-down): from a step away (14721) B + stick up-right dodges onto it, the
+# panel opens, DOWN picks the 2nd button (MBSTRG12 level 2: this map, the other floor), A rides.
+# `screen` = the presented frame:   1 the panel up   2 floor 2 picked   3 standing on the new floor
+name dodge-elevator
+map MBSTRG12.MAP
+mapscript on
+seed 1
+duration 14
+cleararea 10
+dude tile 14721 rot 0
+dude hp 3000
+
+axis 2000 LX 25600
+axis 2000 LY -19200
+tap +60 B
+axis +100 LX 0
+axis +0 LY 0
+note 3500 the panel should be up
+screen 3600
+tap 4500 DOWN
+tap 5300 A 200
+screen +300
+screen +2000
+note 9000 after the ride
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 .*cost=0
+expect \[FLOW/fm-spatial\] tile=14520 dodge=1
+expect \[FLOW/elev-closed\] picked=1
+expect \[ACTION/dodge-end\] n=1 why=teleported .*tile=14920 elev=1
+expect-not \[ACTION/dodge-end\] n=1 why=(done|blocked|taken|map)
+expect-count 1 \[FLOW/fm-spatial\]
+expect \[STATE/critter\] DUDE pid=\d+ tile=14920 x=0 y=0 .*anim=0 .*busy=0

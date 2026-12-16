@@ -1,0 +1,28 @@
+# MODS film (2026-12-15, his „udělej filmy i pro ostatní řádky“): Free movement On -- the stick pushed straight up, then down.
+name clip-freemove-1
+map DESERT1.MAP
+seed 1
+duration 9
+cfg free_move 1
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+clip 300 freemove-1 100 60 0
+axis 300 LY -32767
+axis 1400 LY 0
+axis 1500 LY 32767
+axis 2600 LY 0
+axis 2700 LY -32767
+axis 3800 LY 0
+axis 3900 LY 32767
+axis 5000 LY 0
+axis 5100 LY -32767
+axis 6200 LY 0
+axis 6300 LY 32767
+axis 7400 LY 0
+axis 7500 LY -32767
+axis 8600 LY 0
+axis 8700 LY 32767
+axis 9800 LY 0
+
+expect clip-done name=freemove-1 pictures=100 written=1

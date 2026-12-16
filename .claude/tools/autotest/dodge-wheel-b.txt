@@ -1,0 +1,38 @@
+# A B THAT BACKS OUT OF A WHEEL IS NO DODGE (from Fallout 2 Realtime's review 2026-11-30; F1 port 2026-12-02). The
+# wheels are aimed with the LEFT stick, so in a fight it is pushed whenever a segment is lit -- and the hook skips its
+# button edges while a wheel is up, so the B pressed there came back as a fresh press once the wheel was gone: a
+# quickstep (2 AP, two hexes) nobody pressed for.
+#   part 1: L3 opens the SKILL wheel, the stick lights a skill, B backs out (marked as pressed under a wheel:
+#           gpui_b_under_wheel; its release is B's tap, as before the dodge)
+#   part 2: Y held opens the WEAPON wheel, the stick lights a segment, B is pressed under it and held on as Y lets go
+# A knife raider far off makes it a fight. `screen` = the presented frame:   1 the skill wheel up, a skill lit
+name dodge-wheel-b
+map DESERT1.MAP
+seed 1
+duration 9
+dude tile 20100 rot 2
+dude hp 300
+dude item 40 2
+dude item 4 1
+
+spawn 16777291 22500 rot 5 wield 4 hostile
+
+# part 1: the skill wheel
+tap 2000 L3
+axis +400 LX 32767
+screen +300
+tap +200 B 200
+axis +350 LX 0
+# part 2: the weapon wheel
+pad 4200 Y 1
+axis +450 LX 32767
+pad +200 B 1
+pad +200 Y 0
+pad +250 B 0
+axis +100 LX 0
+note +1500 end
+
+# the checks (run.js)
+expect-count 2 \[FLOW/world-hold\] on why=wheel
+expect-not \[INPUT/dodge-press\]
+expect-not \[ACTION/dodge

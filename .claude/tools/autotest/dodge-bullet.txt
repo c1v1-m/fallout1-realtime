@@ -1,0 +1,25 @@
+# THE DODGE AGAINST BULLETS (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): a pistol raider shoots at the dude
+# from 6 hexes, and the dude (bot policy quickstep) dodges sideways `reaction` s after each of its shots leaves the
+# raise. A bullet is hitscan after the re-aim at its discharge: only the dodge's i-frames make one miss -- a shot that
+# arrives while he steps off is a [COMBAT/dodge-iframe] kind=bullet, and the tracers fly on past him.
+# ⚠️ A SHARP SHOT (PE 10, to-hit 95; review of the F1 port 2026-12-04): only a shot whose roll HIT is a dodge-iframe line,
+# and this raider's own eye (to-hit 52) missed most of them on the roll -- 1 to 3 lines in 7 shots, so the check below
+# rode on luck (it failed on 1). Now most would hit (5 to 8 lines in 8 shots), and the dodge takes every one (hp kept).
+name dodge-bullet
+map DESERT1.MAP
+seed 1
+duration 20
+reaction 0.05
+dude tile 20100 rot 2
+dude stat AG 8
+dude stat EN 8
+dude hp 300
+
+spawn 16777291 21300 rot 5 wield 8 item 29 6 hostile stat PE 10
+
+at 0 quickstep
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 .*cost=2
+expect-count >=2 \[COMBAT/dodge-iframe\] .*kind=bullet
+expect-not \[COMBAT/dodge-iframe\] .*kind=(melee|thrown|proj)

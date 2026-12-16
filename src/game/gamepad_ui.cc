@@ -40,6 +40,7 @@
 #include "game/perk.h"
 #include "game/pipboy.h"
 #include "game/radial_wheel.h"
+#include "game/scripts.h" // game_time, the squad command mode
 #include "game/select.h"
 #include "game/skill.h"
 #include "game/stat.h" // stat_name, for the drug wheel's effect line
@@ -53,6 +54,7 @@
 #include "plib/gnw/mouse.h"
 #include "plib/gnw/rect.h"
 #include "plib/gnw/svga.h"
+#include "plib/gnw/winmain.h" // GNW95_isActive: no rumble with the window in the background
 
 namespace fallout {
 
@@ -270,6 +272,46 @@ void gamepad_ui_bump_input_epoch()
     gpui_input_epoch++;
 }
 
+// SPENT BUTTONS (from Fallout 2, 2026-12-16, for the squad command mode): a press a screen took -- the mode's R3 / L3 --
+// is spent until it is let go, a bit per SDL_GameControllerButton, so the trackers on the tick that never see the input
+// epoch (R3's called shot, L3's skill wheel, the wheels' A) do not take the same press as their own a frame later.
+static unsigned int gpui_spent_buttons = 0;
+
+static const char* gpui_button_trace_name(int button)
+{
+    const char* name = SDL_GameControllerGetStringForButton((SDL_GameControllerButton)button);
+    return name != NULL ? name : "?";
+}
+
+// A spent button let go is an ordinary button again. Once a frame from the hook (every loop) and the tick.
+static void gpui_spent_refresh(SDL_GameController* pad)
+{
+    if (gpui_spent_buttons == 0) {
+        return;
+    }
+    for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX && b < 32; b++) {
+        unsigned int bit = 1u << b;
+        if ((gpui_spent_buttons & bit) != 0 && SDL_GameControllerGetButton(pad, (SDL_GameControllerButton)b) == 0) {
+            gpui_spent_buttons &= ~bit;
+            trace_event(TRACE_INPUT, "pad-spent", "let-go=%s", gpui_button_trace_name(b));
+        }
+    }
+}
+
+// The live state of a button for a tracker that never sees the input epoch: a spent one reads as up until let go.
+static bool gpui_button_down(SDL_GameController* pad, SDL_GameControllerButton button)
+{
+    bool down = SDL_GameControllerGetButton(pad, button) != 0;
+    if ((gpui_spent_buttons & (1u << button)) == 0) {
+        return down;
+    }
+    if (!down) {
+        gpui_spent_buttons &= ~(1u << button);
+        trace_event(TRACE_INPUT, "pad-spent", "let-go=%s", gpui_button_trace_name(button));
+    }
+    return false;
+}
+
 // An A press whose interaction was held back because a use-on item is in hand, so the press might
 // still turn out to be a HOLD (which arms the use-item cursor instead). Set in gpui_action_buttons
 // on the press edge, resolved in gpui_useon_arm on the tick: armed -> dropped, released early ->
@@ -352,6 +394,12 @@ bool gamepad_ui_set_suppress_a_click(bool suppress)
 static bool gpui_aim_swallow_b = false; // that B press is spent
 
 static bool gpui_on_virtual_pad = false; // the handle is autotest.cc's virtual pad
+// THE PAD DROPPED OUT (2026-12-16, his Build 7, 8 and 9): a dead battery or a wireless pad gone to sleep used to
+// leave the realtime world running with nobody at the controls. A real pad that was attached and is gone arms this;
+// the tick opens the pause menu at the first moment the map is the screen (gpui_pad_lost_tick). The pad coming back
+// first disarms it. cfg pad_lost_pause (MODS "Pad lost: pause"), default on.
+static bool gpui_pad_lost_pending = false;
+static bool gpui_pad_lost_pause = true;
 
 // Opens the first connected controller if we don't have one yet.
 static void gpui_acquire()
@@ -391,9 +439,18 @@ SDL_GameController* gamepad_ui_get_controller()
     if (gpui_controller != NULL && !SDL_GameControllerGetAttached(gpui_controller)) {
         SDL_GameControllerClose(gpui_controller);
         gpui_controller = NULL;
+        if (!gpui_on_virtual_pad && gpui_pad_lost_pause) {
+            gpui_pad_lost_pending = true;
+            trace_event(TRACE_FLOW, "pad-lost", "armed=1");
+        }
     }
 
+    bool hadPad = gpui_controller != NULL;
     gpui_acquire();
+    if (!hadPad && gpui_controller != NULL && gpui_pad_lost_pending) {
+        gpui_pad_lost_pending = false; // back before the map got a chance: nothing to stop
+        trace_event(TRACE_FLOW, "pad-lost", "back=1");
+    }
 
     return gpui_controller;
 }
@@ -471,6 +528,7 @@ void gamepad_ui_set_suppress_snap(bool active)
 
 // MODS "Combat" Turn-based: the pad in the original's fight (defined with gamepad_ui_tb_turn_tick).
 static bool gpui_tb_turn_open = false; // inside combat_input: his turn
+static bool gpui_tb_cursor_free(); // the right stick (or the mouse) has the turn's cursor
 static bool gpui_tb_end_requested = false; // the D-pad Right hold, for his turn's pump to decide and press
 static bool gpui_tb_quiet();
 static void gpui_tb_end_press();
@@ -881,6 +939,20 @@ static bool gpui_hostile_in_range_cached = false;
 // run their own input loop, which must keep receiving gamepad input.
 static bool gpui_in_mouse_hook = false;
 
+// --- THE SQUAD COMMAND MODE: its flags, read from the hook (the mode itself is further down, gpui_squad_*) ---
+//
+// LT + A opens it (Fallout 2 Realtime, 2026-11-12, his design "A": „přidej nestřílej a vyléčit mě, změň zbraň, můžu
+// mu i říkat kam má jít?“). The flag lives here for both games so every wheel, the hook and the use-on tracker can
+// stand aside for it; only Fallout 2 ever sets it (Fallout 1 has no COMBAT CONTROL to order with).
+static bool gpui_squad_open = false;
+// "Some companion of his is on this floor, alive and awake" -- sampled once a frame by the tick (combat_rt reads the
+// party list) and read by the hook, which must stay I/O-free (see gpui_hostile_in_range_cached). Without one, LT + A
+// stays what A always was.
+static bool gpui_squad_have_companion = false;
+// LT + A pressed (gpui_action_buttons); the mode opens on the safe tick (gpui_drain_requests) -- it makes windows.
+static bool gpui_squad_open_pending = false;
+static unsigned int gpui_squad_open_since = 0;
+
 // A/Y -> left mouse button, RB -> right mouse button, and left-stick navigation
 // of hold-drag action popups. A's role is decided at the press edge and latched
 // for the press: in a modal menu A always clicks; in gameplay A interacts (left
@@ -913,6 +985,8 @@ static void gpui_action_buttons(SDL_GameController* pad, int* dx, int* dy, int* 
     // Last time (ms) a hostile was in attack range or a lock was held -- the anchor for
     // the post-kill loot cooldown that keeps an A-spam tail from looting a fresh corpse.
     static unsigned int gpui_combat_a_time = 0;
+    // This A press opened the squad command mode (LT + A): no interaction, no loot, no click comes of it.
+    bool squadPress = false;
 
     bool aNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
     bool yNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_Y) != 0;
@@ -971,13 +1045,30 @@ static void gpui_action_buttons(SDL_GameController* pad, int* dx, int* dy, int* 
         }
         bool postKillCooldown = get_time() - gpui_combat_a_time < GPUI_POST_KILL_LOOT_MS;
 
-        if (aEdge && gpui_tb_quiet()) {
+        // ⚠️ LT + A = THE SQUAD COMMAND MODE (2026-11-12, his design "A", „přidej nestřílej a vyléčit mě, změň zbraň,
+        // můžu mu i říkat kam má jít?“): with LT held and a companion of his on this floor, A opens it instead of acting
+        // -- taken here, on the PRESS, as LT + Y and LT + D-pad are, and SPENT: no interaction, no loot, no walk-click,
+        // no use-on hold (gpui_useon_arm stands aside while the mode is up). Not over a menu, a conversation, a script's
+        // scene, a wheel or an armed crosshair (there A is the confirm). Opened on the safe tick (gpui_drain_requests).
+        // With nobody to order, LT + A is what A always was -- the adjacent corpse's loot under a held lock.
+        if (aEdge && gpui_squad_have_companion && !gpui_squad_open && gamepad_ui_aim_trigger_held()
+            && !gamepad_ui_menu_active() && !dialog_active() && !gpui_targeting_cursor_armed() && intface_is_enabled()
+            && !combat_rt_script_ui_locked() && !gpui_action_popup_active && !radial_wheel_is_open()) {
+            squadPress = true;
+            gpui_squad_open_pending = true;
+            gpui_squad_open_since = get_time();
+            gpui_a_interacting = true;
+            aLooting = true; // the press is spent: no click at the cursor while it stays down
+            trace_event(TRACE_INPUT, "squad-press", "src=lt+a");
+        }
+
+        if (aEdge && !squadPress && gpui_tb_quiet()) {
             // MODS "Combat" Turn-based: an enemy's turn, or his own swing or step. The press is dropped -- not
             // queued for the prompt (which acts on his next turn's tick, or after the fight), and no click.
             gpui_a_interacting = false;
             aLooting = false;
             trace_event(TRACE_INPUT, "tb-pad", "A -> dropped why=%s", gpui_tb_turn_open ? "busy" : "not-his-turn");
-        } else if (aEdge) {
+        } else if (aEdge && !squadPress) {
             // A-button arbitration: attack vs. world interact.
             //  - Menu / dialog ALWAYS interact (so A picks a button / reply; a stale lock or
             //    hostile-in-range left over from combat must not swallow the click).
@@ -1002,7 +1093,10 @@ static void gpui_action_buttons(SDL_GameController* pad, int* dx, int* dy, int* 
             // override that lets an adjacent object beat a fight, so proximity handed A away. It
             // also fixes the mirror case -- with a hostile in range and nothing adjacent, A would
             // have ATTACKED instead of applying the armed skill.
-            bool targetingArmed = gpui_targeting_cursor_armed();
+            //
+            // ...and so does the cursor of his turn in a turn-based fight (combat_rt_tb_cursor_on): A clicks what it
+            // points at, the prompt is put away for as long as it is up.
+            bool targetingArmed = gpui_targeting_cursor_armed() || combat_rt_tb_cursor_on();
 
             // ⚠️ A ALWAYS INTERACTS NOW. The whole arbitration this used to run -- "is a hostile in
             // weapon range, is there a lock, is the thing I am standing at adjacent enough to beat
@@ -1119,7 +1213,8 @@ static void gpui_action_buttons(SDL_GameController* pad, int* dx, int* dy, int* 
             unsigned int now = get_time();
             bool second = now - aLastTapAt <= GPUI_LOOT_DOUBLE_TAP_MS;
 
-            if (second && !aTapLooted
+            if (second && !aTapLooted && !squadPress
+                && !combat_rt_tb_cursor_on()
                 && !gpui_targeting_cursor_armed()
                 && !gamepad_ui_menu_active()
                 && !dialog_active()
@@ -1156,7 +1251,9 @@ static void gpui_action_buttons(SDL_GameController* pad, int* dx, int* dy, int* 
             // aimed from the hand) is a DIFFERENT mode and still needs A to confirm on the target.
             // Interactions are unaffected either way: A reaches doors, corpses and people through
             // interact_prompt's queued request, never through this synthetic click.
+            // (The cursor of his turn points at an enemy on purpose: there A is the click, and it attacks.)
             bool worldAttackClick = gmouse_3d_get_mode() == GAME_MOUSE_MODE_CROSSHAIR
+                && !combat_rt_tb_cursor_on()
                 && !gamepad_ui_menu_active()
                 && !dialog_active()
                 && !inven_any_open();
@@ -1325,6 +1422,13 @@ static void gpui_open_dpad_screen(int which)
 // that used to sit on it: B is cancel-only now, the drug wheel moved to Y, the weapon wheel to X,
 // the ammo wheel to RB, and the skill wheel off L3 onto LB.
 static bool gpui_consumed_b = false;  // B:  tap cancels, hold opens the DRUG wheel
+// ...unless it was pressed with the left stick pushed: then it was THE DODGE (gpui_b_dodge_stick), and neither the
+// drug wheel (gpui_quick_wheel) nor anything on its release comes of it. A dodge combat_rt then REFUSED gives the
+// hold back (gamepad_ui_dodge_refused).
+static bool gpui_dodge_b = false;
+// A B that went down while a wheel or the aimed-shot picker was up (gamepad_ui_tick): theirs, held on after they go
+// or not -- never the dodge. Until it is let go.
+static bool gpui_b_under_wheel = false;
 static bool gpui_consumed_y = false;  // Y:  tap swaps hands, hold opens the WEAPON wheel, LT+Y spends it
 static bool gpui_consumed_x = false;  // X:  tap switches firing mode, hold RUNS (no wheel any more)
 static bool gpui_consumed_lb = false; // LB: tap reloads, hold draws the LB quick slot (2026-10-15)
@@ -1394,6 +1498,11 @@ static bool gpui_reload_charged = false;
 // called-shot window the pad opens on R3. That window is modal, so the key only asks and the safe
 // tick opens it (gpui_drain_requests) -- the same deferral every item use here gets.
 static bool gpui_called_shot_pending = false;
+
+// SQUAD ORDERS (2026-11-11): the order an LT + D-pad press asked for (COMBAT_RT_ORDER_*), or -1. Given on the safe
+// tick (gpui_drain_requests): it floats a line over a companion and repaints the world, which the hook may not do.
+static int gpui_squad_order_pending = -1;
+static unsigned int gpui_squad_order_since = 0;
 
 // When the player last moved the REAL mouse or pressed one of its buttons (see gpui_mouse_hook_impl).
 // The mouse only aims and attacks while it is actually being used: a pad player whose cursor merely
@@ -1565,6 +1674,12 @@ static void gpui_request_reload()
     }
 }
 
+void gamepad_ui_request_reload(const char* src)
+{
+    trace_event(TRACE_INPUT, "reload-ask", "src=%s", src);
+    gpui_request_reload();
+}
+
 // THE FIRING MODE (single -> AIMED -> burst), for LT+Y and the keyboard's F. A weapon with nothing
 // to switch to buzzes.
 static void gpui_cycle_fire_mode(const char* src)
@@ -1577,6 +1692,53 @@ static void gpui_cycle_fire_mode(const char* src)
         gsound_play_sfx_file("iisxxxx1");
     }
     trace_event(TRACE_INPUT, "fire-mode", "src=%s ok=%d", src, can ? 1 : 0);
+}
+
+// THE DODGE ON B (from Fallout 2 Realtime, his pick „postav úskok“ 2026-11-30; here on his „Yes, port it“ 2026-12-02;
+// combat_rt.cc has the design). A B pressed with the LEFT STICK pushed past GPUI_DODGE_STICK is a quickstep that way,
+// AT ONCE -- on the press, with no tap-vs-hold wait, because a dodge that waits 220 ms to learn it is not a drug wheel
+// comes too late. The press is the dodge's alone: no drug wheel on its hold, no cancel on its release. With the stick
+// at rest B is what it always was (tap = cancel, hold = the drugs). In a realtime fight, and out of a fight in both
+// modes (free there, see combat_rt's rt_dodge_start). ⚠️ NEVER IN A TURN-BASED FIGHT (2026-12-14): the original has no
+// dodge, so on his turn B keeps its job with the stick pushed as with it at rest. Not while anything else owns B: a
+// wheel, the aim picker, the action popup, the inventory -- nor a B pressed while one of them was up and held on after
+// it went (gpui_b_under_wheel) -- nor where B's tap has a job of its own the stick does not undo: an armed skill or the
+// use-item crosshair (B puts it away), a talk, a menu, a scene with the bar off. True with the stick (screen space, y
+// down) in *x / *y.
+#define GPUI_DODGE_STICK 0.5f
+
+static bool gpui_b_dodge_stick(SDL_GameController* pad, float* x, float* y)
+{
+    if (!combat_rt_module_active() || combat_rt_tb_fight() || !combat_rt_get_dodge()) {
+        return false;
+    }
+    if (radial_wheel_is_open() || gpui_squad_open || gamepad_ui_aim_body_active() || gpui_action_popup_active
+        || inven_any_open() || gpui_b_under_wheel) {
+        return false;
+    }
+    if (gpui_skill_cursor_armed() || gmouse_3d_get_mode() == GAME_MOUSE_MODE_USE_CROSSHAIR || dialog_active()
+        || gamepad_ui_menu_active() || options_is_open() || !intface_is_enabled()) {
+        return false;
+    }
+    float lx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX) / GPUI_AXIS_MAX;
+    float ly = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY) / GPUI_AXIS_MAX;
+    if (lx * lx + ly * ly < GPUI_DODGE_STICK * GPUI_DODGE_STICK) {
+        return false;
+    }
+    *x = lx;
+    *y = ly;
+    return true;
+}
+
+// ⚠️ A REFUSED DODGE GIVES B'S HOLD BACK (F2's review 2026-11-30). The hook claims the press before combat_rt knows
+// whether the dodge can happen at all (no AP, out of breath, staggered, winding up...), and a claimed press opens no
+// drug wheel -- so B + stick held exactly when a stimpak is wanted only buzzed: realtime before the dodge opened the
+// wheel there. Called by combat_rt on the tick that refused it (not for a press inside a running slide: that one is
+// a dodge chained too early, still the dodge's). The TAP stays spent: the buzz is its answer, and B's cancel on top
+// would end the very stagger that refused it (combat_rt_cancel_player_action cuts the hit's pose).
+void gamepad_ui_dodge_refused()
+{
+    gpui_dodge_b = false;
 }
 
 static void gpui_button_shortcuts(SDL_GameController* pad)
@@ -1686,6 +1848,10 @@ static void gpui_button_shortcuts(SDL_GameController* pad)
     if (yPressed) {
         gpui_consumed_y = false;
     }
+    // ...and B's dodge mark: a press is a dodge only when the gameplay branch below says so (gpui_b_dodge_stick).
+    if (bPressed) {
+        gpui_dodge_b = false;
+    }
 
     // ⚠️ A SCREEN JUST RAN ITS OWN INPUT LOOP (inventory, pause menu, Pip-Boy, a confirmation
     // box, load/save). Same counter and the same reasoning as gpui_action_buttons: these statics
@@ -1725,6 +1891,18 @@ static void gpui_button_shortcuts(SDL_GameController* pad)
         }
         if (yNow) {
             gpui_consumed_y = true;
+        }
+        // ...and a D-pad direction still down (review 2026-11-11): the forget below wipes the hold on every frame a
+        // menu is up, so a direction held as one closes (the called-shot window is moved with the D-pad, under LT)
+        // read as a fresh press -- with LT a squad order, without it a tap or a hold. Spent until it is let go.
+        int dirHeld = upNow ? GPUI_DPAD_PIPBOY
+            : downNow     ? GPUI_DPAD_CHAR
+            : leftNow     ? GPUI_DPAD_AUTOMAP
+            : rightNow    ? GPUI_DPAD_END_COMBAT
+                          : -1;
+        if (dirHeld != -1) {
+            gpui_dpad_held = dirHeld;
+            gpui_dpad_handled = true;
         }
         return;
     }
@@ -1959,13 +2137,46 @@ static void gpui_button_shortcuts(SDL_GameController* pad)
                     gsound_play_sfx_file("iisxxxx1");
                 }
             }
+            bool fromRest = gpui_dpad_held == -1;
             gpui_dpad_held = dirNow;
             gpui_dpad_down_time = get_time();
             gpui_dpad_handled = false;
+            // ⚠️ LT + D-PAD = SQUAD ORDERS (2026-11-11, his design "B", „Obojí, nejdřív B“): with LT held, a D-pad
+            // PRESS orders every companion at once -- Up attack the locked target first, Down follow, Left hold, Right
+            // charge (combat_rt_squad_order). Taken on the press, as LT+Y is: on the release, letting go of LT a hair
+            // early would turn the order into a prompt cycle or a scroll. The press is spent either way -- no tap
+            // (the prompt, the messages) and no hold (a screen) comes of it. Only from a D-pad at rest: rolling the
+            // thumb from one direction into the next is not a second order. Without LT nothing here changes.
+            // ⚠️ NOT IN A TURN-BASED FIGHT (MODS "Combat"): no squad orders there (every companion takes its own turn), and
+            // LT held through the turns is how the lock is kept -- so LT + the Right hold must still end his turn, and
+            // the D-pad is the D-pad. Out of a fight the press stays the squad's, refused (why=turn-based).
+            if (dirNow != -1 && gamepad_ui_aim_trigger_held() && !combat_rt_tb_fight()) {
+                gpui_dpad_handled = true;
+                if (fromRest) {
+                    int order = COMBAT_RT_ORDER_CHARGE; // Right
+                    if (dirNow == GPUI_DPAD_PIPBOY) {
+                        order = COMBAT_RT_ORDER_ATTACK; // Up
+                    } else if (dirNow == GPUI_DPAD_CHAR) {
+                        order = COMBAT_RT_ORDER_FOLLOW; // Down
+                    } else if (dirNow == GPUI_DPAD_AUTOMAP) {
+                        order = COMBAT_RT_ORDER_HOLD; // Left
+                    }
+                    gpui_squad_order_pending = order;
+                    gpui_squad_order_since = get_time();
+                    trace_event(TRACE_INPUT, "squad-press", "dir=%d order=%d", dirNow, order);
+                }
+            }
         }
 
         if (dirNow != -1 && !gpui_dpad_handled && get_time() - gpui_dpad_down_time >= GPUI_DPAD_HOLD_MS) {
             gpui_dpad_handled = true;
+            // ...and no screen opens while LT is down (2026-11-11): LT came down during this hold (an order is taken
+            // only on a press with LT already held, above), so the hold is nobody's -- LT + D-pad is the squad's.
+            // (Not in a Turn-based fight, where it is the D-pad's: see the press above.)
+            if (gamepad_ui_aim_trigger_held() && !combat_rt_tb_fight()) {
+                trace_event(TRACE_INPUT, "dpad-hold-lt", "dir=%d", dirNow);
+                return;
+            }
             switch (dirNow) {
             case GPUI_DPAD_PIPBOY:
                 if (isInCombat()) {
@@ -2100,6 +2311,18 @@ static void gpui_button_shortcuts(SDL_GameController* pad)
         gpui_qs_release(GPUI_QS_RB);
     }
 
+    // B + LEFT STICK = THE DODGE, in a realtime fight or out of any (gpui_b_dodge_stick), on the press. Asked of combat_rt,
+    // which acts on it on this frame's tick -- an animation is never registered from this hook. The press is spent: its
+    // release cancels nothing and its hold opens no drug wheel (gpui_dodge_b, read by gpui_quick_wheel) -- unless
+    // combat_rt refuses the dodge, which gives the hold back (gamepad_ui_dodge_refused).
+    float dodgeX = 0.0f;
+    float dodgeY = 0.0f;
+    if (bPressed && gpui_b_dodge_stick(pad, &dodgeX, &dodgeY)) {
+        gpui_dodge_b = true;
+        gpui_consumed_b = true;
+        combat_rt_request_dodge(dodgeX, dodgeY, false);
+    }
+
     // B: TAP CANCELS, HOLD OPENS THE DRUG WHEEL. The firing mode that briefly lived on this hold
     // moved to X's tap when the wheels were shuffled -- B is "back out of this" everywhere on the
     // pad, and the drugs are back where they were originally built.
@@ -2168,7 +2391,11 @@ static void gpui_button_shortcuts(SDL_GameController* pad)
     // a heal wait for a release. Marks the press spent so the release neither cancels anything nor
     // opens the wheel. DEFERRED to the safe tick like every other item use.
     if (bPressed && (gpui_qs_drawn(GPUI_QS_LB) || gpui_qs_drawn(GPUI_QS_RB))) {
-        // A quick-slot throwable is out: B puts it away (B is cancel everywhere on the pad).
+        // A quick-slot throwable is out: B puts it away (B is cancel everywhere on the pad). ⚠️ THE DODGE'S B
+        // TOO (F2's review 2026-11-30): kept drawn through the step, the grenade flew on the LB / RB release that
+        // followed -- a player who changed his mind on the move threw it two hexes from his own feet. So he steps
+        // aside AND it goes back; the old weapon comes out once the step lets go of the body (gpui_qt_tick's
+        // RESTORE waits for it).
         gpui_consumed_b = true;
         if (lbNow) {
             gpui_consumed_lb = true;
@@ -2899,6 +3126,7 @@ enum {
     GPUI_WHEEL_WEAPON,
     GPUI_WHEEL_AMMO,
     GPUI_WHEEL_EXIT, // the BACK hold's "which exit" (gpui_exit_wheel)
+    GPUI_WHEEL_SQUAD_WEAPON, // a companion's weapons, from the squad command mode (gpui_squad_weapon_open)
 };
 static int gpui_wheel_owner = GPUI_WHEEL_NONE;
 
@@ -2967,7 +3195,7 @@ static void gpui_skill_wheel(SDL_GameController* pad)
     static bool prevB = false;
     static int releasedOn = -1;                // skill highlighted when the stick went to centre
     static unsigned int releasedSince = 0;
-    bool l3Now = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_LEFTSTICK) != 0;
+    bool l3Now = gpui_button_down(pad, SDL_CONTROLLER_BUTTON_LEFTSTICK); // a spent L3 (the squad mode's) reads as up
     bool l3Edge = l3Now && !prevL3;
     prevL3 = l3Now;
     bool bNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B) != 0;
@@ -2989,7 +3217,13 @@ static void gpui_skill_wheel(SDL_GameController* pad)
             gpui_wheel_owner = GPUI_WHEEL_NONE;
             gpui_icons_release();
         } else if (bEdge) {
-            // Closed without a pick.
+            // Closed without a pick. The hook skips its button edges while a wheel is up (gpui_mouse_hook_impl), so the
+            // B that closed this -- still down on the next frame -- rises there as a fresh press, and its release is
+            // B's tap as it always was here. ⚠️ NEVER A DODGE, though the left stick that aims this wheel is pushed
+            // whenever a skill is lit: gamepad_ui_tick marked that B as pressed under a wheel before this ran
+            // (gpui_b_under_wheel). Fallout 2 spends it here with the input epoch as well; that also took the tap
+            // from its release -- B changed with no dodge in it, the MODS row off included (review of the F1
+            // port, 2026-12-04) -- so here the mark alone does it.
             radial_wheel_close();
             gpui_wheel_owner = GPUI_WHEEL_NONE;
             gpui_icons_release();
@@ -3027,7 +3261,8 @@ static void gpui_skill_wheel(SDL_GameController* pad)
         return;
     }
 
-    if (l3Edge && !blocked) {
+    // Not over the squad command mode (LT + A): L3 does nothing there.
+    if (l3Edge && !blocked && !gpui_squad_open) {
         releasedOn = -1;
         gpui_open_skill_wheel();
         if (radial_wheel_is_open()) {
@@ -3243,10 +3478,19 @@ static void gpui_ammo_detail(Object* ammo, char* out, size_t size)
 // "damage, what it eats, and how much of that I am carrying". The ammo count is the whole point of
 // the line: a gun's magazine is already on its badge, but whether there is a second magazine in
 // your pack is what actually decides which weapon you pull.
+// ...counting the rounds in `owner`'s pack: the dude's for his own wheel, a companion's for the squad command's WEAPON
+// wheel (gpui_squad_weapon_open).
+static void gpui_weapon_detail_of(Object* owner, Object* weapon, char* out, size_t size);
+
 static void gpui_weapon_detail(Object* weapon, char* out, size_t size)
 {
+    gpui_weapon_detail_of(obj_dude, weapon, out, size);
+}
+
+static void gpui_weapon_detail_of(Object* owner, Object* weapon, char* out, size_t size)
+{
     out[0] = '\0';
-    if (weapon == NULL) {
+    if (weapon == NULL || owner == NULL) {
         return;
     }
 
@@ -3702,7 +3946,8 @@ static void gpui_ap_wait_tick()
         end = "released";
     } else if (elapsed_time(gpui_ap_wait_since) > GPUI_AP_WAIT_MS) {
         end = "timeout";
-    } else if (combat_rt_player_ap() >= gpui_pack_cost()) {
+    } else if (combat_rt_player_ap() >= gpui_pack_cost() && !combat_rt_dude_dodging(obj_dude)) {
+        // (Not while a dodge has the body: the jab would not register, and the drug would go in with none.)
         int slot = gpui_ap_wait_slot;
         int pid = gpui_ap_wait_pid;
         gpui_ap_wait_slot = -1;
@@ -5017,8 +5262,16 @@ static void gpui_quick_wheel(SDL_GameController* pad)
     }
 
     // Ignore the shared overlay while one of the other wheels owns it. A B pressed then is that wheel's
-    // (the exit wheel closes on it): held on after it closes, it must not open this one.
+    // (the exit wheel closes on it): held on after it closes, it must not open this one (review 2026-11-10).
     if (radial_wheel_is_open() && gpui_wheel_owner != GPUI_WHEEL_QUICK) {
+        if (qbEdge) {
+            qbHandled = true;
+        }
+        return;
+    }
+    // ...and the same under the squad command mode (LT + A), where B backs out of it: held on after it closes, that B
+    // must not open the drug wheel 220 ms later.
+    if (gpui_squad_open) {
         if (qbEdge) {
             qbHandled = true;
         }
@@ -5064,7 +5317,9 @@ static void gpui_quick_wheel(SDL_GameController* pad)
         return;
     }
 
-    if (qbNow && !qbHandled && !blockedOpen && get_time() - qbDownTime >= GPUI_QUICK_HOLD_MS) {
+    // (A B that was the dodge -- pressed with the stick pushed -- is held on through the step as often as not: it
+    // never opens the wheel.)
+    if (qbNow && !qbHandled && !blockedOpen && !gpui_dodge_b && get_time() - qbDownTime >= GPUI_QUICK_HOLD_MS) {
         qbHandled = true;
         gpui_open_quick_wheel();
         if (radial_wheel_is_open()) {
@@ -5514,8 +5769,8 @@ static void gpui_lockpick_retry_tick()
     }
 
     // Wait for the attempt to play out: the walk there, the hands, the script's roll.
-    if (age < GPUI_PICK_RETRY_MIN_MS || anim_busy(obj_dude) || radial_wheel_is_open() || gamepad_ui_menu_active()
-        || dialog_active() || inven_any_open() || !intface_is_enabled()) {
+    if (age < GPUI_PICK_RETRY_MIN_MS || anim_busy(obj_dude) || radial_wheel_is_open() || gpui_squad_open
+        || gamepad_ui_menu_active() || dialog_active() || inven_any_open() || !intface_is_enabled()) {
         return;
     }
 
@@ -5927,6 +6182,16 @@ static void gpui_weapon_wheel(SDL_GameController* pad)
         gpui_weapon_page = 0; // a fresh summon always starts on the first page
     }
 
+    // Y is the squad command mode's while it is up (LT + A: since 2026-11-13 Y there switches their healing of him,
+    // gpui_squad_mode), and a Y pressed there and held on after it is not a wheel hold -- that one Y closed the mode as
+    // an order. First, above the other wheels' return: the mode's own companion weapon wheel is one of them, and a Y
+    // pressed while it is up must be spent the same way.
+    if (gpui_squad_open) {
+        if (wyEdge) {
+            wyHandled = true;
+        }
+        return;
+    }
     // Ignore the shared overlay while one of the other wheels owns it.
     if (radial_wheel_is_open() && gpui_wheel_owner != GPUI_WHEEL_WEAPON) {
         return;
@@ -6127,6 +6392,36 @@ static bool gpui_ammo_collect(Object** weaponOut, bool* canUnloadOut)
     return true;
 }
 
+// The kind of round the original's bar reload would load into `weapon` now (item_w_try_reload's own choice,
+// nothing moved): the first box in the pack that fits. -1: none.
+static int gpui_bar_reload_pid(Object* weapon)
+{
+    int index = -1;
+    Object* ammo;
+    while ((ammo = inven_find_type(obj_dude, ITEM_TYPE_AMMO, &index)) != NULL) {
+        if (item_w_can_reload(weapon, ammo)) {
+            return ammo->pid;
+        }
+    }
+    return -1;
+}
+
+// THE AMMO SEATS' PRICE (the weapon wheel's UNLOAD, and its boxes: `box`, NULL for UNLOAD). Realtime: a
+// reload's 2 either way. In the original's fight (MODS "Combat" Turn-based) what the original charges for the
+// same thing (Fallout 2's review 2026-11-30): it empties a gun only in its inventory, and loads a kind its bar's
+// reload would not take (a gun is only loaded with another kind empty -- item_w_can_reload) only there too --
+// the inventory's price, gpui_pack_cost, as the wheel's other seats; the kind the bar takes is its reload's 2.
+static int gpui_ammo_price(Object* weapon, Object* box)
+{
+    if (!combat_rt_tb_fight()) {
+        return 2;
+    }
+    if (box != NULL && weapon != NULL && box->pid == gpui_bar_reload_pid(weapon)) {
+        return 2;
+    }
+    return gpui_pack_cost();
+}
+
 // Dump the magazine back into the pack. Mirrors the inventory's own UNLOAD action (inventry.cc):
 // item_w_unload hands back ONE box at a time and leaves any overflow in the weapon, so it has to be
 // looped -- a weapon holding more rounds than one box's capacity would otherwise be half-emptied.
@@ -6135,8 +6430,11 @@ static void gpui_ammo_unload()
     // ⚠️ AP FIRST, before anything moves. Both of these charge unconditionally at the bottom
     // now, so an empty pool has to bounce here or it would go negative -- and refusing halfway
     // would leave ammo half-moved. Same rule as the tap-X reload and gpui_quick_use.
-    if (combat_rt_player_ap() < 2) {
+    // (In a Turn-based fight the original's inventory price: gpui_ammo_price.)
+    int price = gpui_ammo_price(gpui_ammo_weapon, NULL);
+    if (combat_rt_player_ap() < price) {
         gsound_play_sfx_file("iisxxxx1");
+        trace_event(TRACE_INPUT, "ammo-refused", "why=ap unload=1 ap=%d cost=%d", combat_rt_player_ap(), price);
         return;
     }
 
@@ -6169,7 +6467,9 @@ static void gpui_ammo_unload()
     // hand you a cost-free way to stall in a firefight. REFUSES when the pool cannot pay, matching
     // the tap-X reload (which always did) and gpui_quick_use (which stopped being an exception on
     // 2026-08-29). Checked before anything is moved, so a refusal leaves the gun untouched.
-    combat_rt_spend_ap(2);
+    // (In a Turn-based fight the original's inventory price: gpui_ammo_price.)
+    combat_rt_spend_ap(price);
+    trace_event(TRACE_ACTION, "ammo-unload", "pid=%d cost=%d ap=%d", weapon->pid, price, combat_rt_player_ap());
     intface_update_items(true);
 
     // ⚠️ SAY THAT IT HAPPENED. Every refusal in here has always buzzed, but the case that WORKED
@@ -6190,8 +6490,11 @@ static void gpui_ammo_load(int index)
     // ⚠️ AP FIRST, before anything moves. Both of these charge unconditionally at the bottom
     // now, so an empty pool has to bounce here or it would go negative -- and refusing halfway
     // would leave ammo half-moved. Same rule as the tap-X reload and gpui_quick_use.
-    if (combat_rt_player_ap() < 2) {
+    // (In a Turn-based fight the price depends on the kind: gpui_ammo_price.)
+    int price = gpui_ammo_price(gpui_ammo_weapon, index >= 0 && index < gpui_ammo_count ? gpui_ammo_slot[index] : NULL);
+    if (combat_rt_player_ap() < price) {
         gsound_play_sfx_file("iisxxxx1");
+        trace_event(TRACE_INPUT, "ammo-refused", "why=ap unload=0 ap=%d cost=%d", combat_rt_player_ap(), price);
         return;
     }
 
@@ -6266,8 +6569,10 @@ static void gpui_ammo_load(int index)
         return;
     }
 
-    // Vanilla charges 2 AP for a reload; mirror the tap-X path, refusal included.
-    combat_rt_spend_ap(2);
+    // Vanilla charges 2 AP for a reload; mirror the tap-X path, refusal included. (In a Turn-based fight the
+    // price was set above by the kind -- the bar's reload or the inventory's.)
+    combat_rt_spend_ap(price);
+    trace_event(TRACE_ACTION, "ammo-load", "pid=%d cost=%d ap=%d", pid, price, combat_rt_player_ap());
     intface_update_items(true);
 
     // ⚠️ SAY THAT IT HAPPENED. Every refusal in here has always buzzed, but the case that WORKED
@@ -8377,9 +8682,9 @@ static void gpui_useon_arm(SDL_GameController* pad)
         return;
     }
 
-    // Nothing to arm from, or somewhere A means something else entirely.
-    if (radial_wheel_is_open() || gamepad_ui_menu_active() || dialog_active() || inven_any_open()
-        || !intface_is_enabled() || gpui_aim_picker_active() || gpui_self_nav) {
+    // Nothing to arm from, or somewhere A means something else entirely -- the squad command mode's A is an order.
+    if (radial_wheel_is_open() || gpui_squad_open || gamepad_ui_menu_active() || dialog_active() || inven_any_open()
+        || !intface_is_enabled() || gpui_aim_picker_active() || gpui_self_nav || combat_rt_tb_cursor_on()) {
         return;
     }
 
@@ -8433,6 +8738,1839 @@ static void gpui_useon_arm(SDL_GameController* pad)
     gpui_cursor_show_time = get_time();
 }
 
+// --- THE SQUAD COMMAND MODE: LT + A (Fallout 2 Realtime, 2026-11-12, his design "A") -------------------------------
+//
+// His ask of 2026-11-11: „přidej nestřílej a vyléčit mě, změň zbraň, můžu mu i říkat kam má jít?“ -- hold fire, heal me,
+// change weapon, and can I tell him where to go. Design "A" of the squad orders he approved (the mock-up's left half;
+// the right half, LT + D-pad, is design "B", gpui_button_shortcuts). "Where to go" -- GO, A on free ground -- was taken
+// out on 2026-11-13 („nehodí se to do této action oriented verze“) and came back on 2026-11-14, his „no to jsem myslel
+// že vrátíš“; Y's healing switch, which came in when it went, stays.
+// LT + A, in the world, opens this mode. The world first SLOWS DOWN, eased, over 1.5 s (his pick 2026-11-12: „ten efekt
+// bude nejdříve zpomalení a pak zastavení“ -- combat_rt_squad_mode_set_open, RT_SQUAD_SLOW_SECONDS) and then holds
+// still, exactly as under a radial wheel (the engine's own background processes too, gpui_world_hold_sync); the mode
+// answers the pad from its first frame, and an order given while the world still slows is given at once. Its close
+// lets the world run at full speed at once.
+//   WHO     "All" to begin with -- every companion on this floor, alive and awake -- and LB / RB step All -> each one,
+//           nearest first -> All. Every one chosen wears an outline round his sprite (GPUI_SQUAD_OUTLINE_RGB) and his
+//           name in green over his head.
+//   CURSOR  a point on the map, moved by the right stick (the left one too, once it has been back in the centre: it is
+//           the walk stick), starting on the LT-locked target, else a few tiles in front of the dude. On a critter's
+//           sprite it takes that critter, else the tile under it; corner brackets frame what it takes.
+//   A       the order for what the cursor is on, named over it and in the legend: an enemy, red ATTACK (corner
+//           brackets round it); a neutral he can see, the same ATTACK in the yellow the LT lock gives a neutral
+//           (2026-11-14, his „Ano, i na neutrály“ -- the companions start that fight, and its team may join it; "see"
+//           is the lock's own rule, combat_rt_squad_kind); free ground, green GO (corner brackets round its tile --
+//           grey where nobody chosen can get; they go there and hold it); the dude, HEAL ME (grey when he is unhurt or
+//           nobody chosen has anything to heal with); a companion, WEAPON (a wheel of what he can hold, and "Auto").
+//           Anything else -- a wall, one on his side who is no companion, a neutral a roof or a wall hides, the map's
+//           black edge: no word, grey brackets round its tile or its sprite, and A buzzes.
+//   X       HOLD FIRE, or OPEN FIRE when every one chosen already holds it -- the legend says which.
+//   Y       NO HEALING, or HEAL ME AGAIN when every one chosen already keeps his supplies from him -- the legend says
+//           which, as for X (his pick 2026-11-13, his preview „A Heal me   X Hold fire   Y No healing   B Back“, after
+//           a press „Y Heal me again“). It is the party dialogue's own switch, „(Stop patching me up. Save your
+//           supplies.)“ / „(You can patch me up again.)“ (combat_rt_medic_set_treats_player): the same state, either
+//           way round. Their medic beat only -- A on the dude still brings him a stimpak whatever Y says. With the
+//           medic beat switched off (combat_rt_medic_beat_enabled, the test the dialogue hides its line by) the legend
+//           has no Y and Y does nothing, not even the buzz.
+//   D-pad   design B's four for who (Up ATTACK the enemy or the neutral under the cursor, Down FOLLOW, Left HOLD, Right
+//           CHARGE), a compass of four words beside the cursor.
+//   B       back out, no order.
+// Every order closes the mode (combat_rt_squad_command: the nearest one who took it says so, "On it.", "Moving.",
+// "Holding fire."...); one refused buzzes and leaves it open. LB / RB and the cursor never close it. Its own marks --
+// the outlines round who and the brackets round the target -- are drawn by the tile overlay (gpui_squad_overlay, after
+// combat_rt's own), its words in small windows of their own over the world, each with the world under it as its
+// background (gpui_squad_text_window; the prompt word's way, interact_prompt.cc ip_place_word). No line runs from who
+// to the target any more: his „nelíbí se mi při rozkazech ty zelené přerušované čárky“ (2026-11-15), and of three
+// previews (that dotted line, none, a solid one) „Bez čar“ -- the outline says who, the brackets and the word where.
+#define GPUI_SQUAD_MAX 8 // companions it steps through: the party is a handful
+#define GPUI_SQUAD_WPN_AUTO_ID (-2) // the weapon wheel's "Auto" (never -1, radial_wheel_highlight_id's "none")
+#define GPUI_SQUAD_WPN_ARMOR_ID (-3) // its "Use best armor" (2026-11-17)
+// The cursor rests on a free tile this long before GO asks the pathfinder whether anyone chosen can get there
+// (combat_rt_squad_can_reach: up to 12000 nodes a companion) -- a stick sweeping the map asks nothing.
+#define GPUI_SQUAD_REACH_SETTLE_MS 120
+#define GPUI_SQUAD_BRACKET 6 // an arm of a corner bracket, in pixels
+#define GPUI_SQUAD_BRACKET_GAP 2 // brackets stand this far off the box they frame (a sprite's, a tile's hex)
+// The outline round every one chosen (his pick 2026-11-12, „Obrys postavy“, after „nelíbí se mi zelené kruhy“ about the
+// hexes it replaced): WHITE, palette 220. No outline of the game's own is white -- it must not read as one of them:
+// vanilla's team green (palette 229-232, cycling: the LT lock's colour for a friendly too, combat_rt
+// rt_aim_outline_type_for) and red (243-247: an enemy, the lock on one; the focus chevron is red too), the yellow of an
+// item, a neutral under the lock and a friendly the right stick points at (OUTLINE_TYPE_ITEM, palette 58,
+// interact_prompt.cc ip_set_outline), and vanilla's ochre for a critter out of the line of fire (OUTLINE_TYPE_32,
+// palette 61 -- the badges' gold, palette 60, is next to it: that gold was the other candidate).
+#define GPUI_SQUAD_OUTLINE_RGB ((31 << 10) | (31 << 5) | 31)
+// The words' windows are taken down when the mode's tick has not run this long -- a screen came up over the world
+// (its own loop), and MOVE_ON_TOP windows would show through it (the prompt hand's lesson, ip_overlay_guard).
+#define GPUI_SQUAD_GUARD_MS 250
+
+enum {
+    GPUI_SQUAD_ON_NONE, // a wall, one on his side who is no companion, a hidden neutral, the black past the map: no
+                        // order
+    GPUI_SQUAD_ON_ENEMY,
+    GPUI_SQUAD_ON_DUDE,
+    GPUI_SQUAD_ON_COMPANION,
+    GPUI_SQUAD_ON_NEUTRAL, // ATTACK as on an enemy, in yellow (2026-11-14): the companions start that fight
+    GPUI_SQUAD_ON_GROUND, // a free tile on this floor: GO
+    GPUI_SQUAD_ON_COUNT,
+};
+
+static const char* const gpui_squad_kind_names[] = { "none", "enemy", "dude", "companion", "neutral", "ground" };
+static_assert((int)(sizeof(gpui_squad_kind_names) / sizeof(gpui_squad_kind_names[0])) == GPUI_SQUAD_ON_COUNT,
+    "one trace name per GPUI_SQUAD_ON_*");
+
+static Object* gpui_squad_members[GPUI_SQUAD_MAX]; // this frame's companions, nearest first (combat_rt_squad_members)
+static int gpui_squad_member_count = 0;
+static Object* gpui_squad_who = NULL; // NULL = All
+static float gpui_squad_cx = 0.0f; // the cursor, a point on the screen
+static float gpui_squad_cy = 0.0f;
+static int gpui_squad_tile = -1; // the tile under it
+static Object* gpui_squad_on = NULL; // the critter whose sprite is under it, or NULL
+static int gpui_squad_kind = GPUI_SQUAD_ON_NONE;
+static bool gpui_squad_ok = false; // A's order can be given there (else its word is grey)
+static unsigned int gpui_squad_tile_since = 0; // when the cursor came onto its tile
+static int gpui_squad_reach_tile = -1; // GO's reach answer, for that tile and who
+static Object* gpui_squad_reach_who = NULL;
+static bool gpui_squad_reach = true;
+static bool gpui_squad_a_armed = false; // A has been up since the open: the opening press is not an order
+static bool gpui_squad_left_armed = false; // the left stick has been back in the centre since the open
+static bool gpui_squad_just_opened = false; // the open's own tick: the buttons are taken as they are
+static unsigned int gpui_squad_opened_at = 0; // get_time() at the open
+static int gpui_squad_game_at = 0; // the game clock at the open: the close traces how far it moved (not at all)
+static unsigned int gpui_squad_last_tick = 0; // the mode's last tick (gpui_squad_guard)
+static unsigned int gpui_squad_last_move = 0; // the cursor's last move (its speed is per 60th of a second)
+static bool gpui_squad_moving = false; // a stick is pushed (the rest is traced when it lets go)
+// A companion whose name stands aside: the refusal it just floated over its head ("No meds.") is where the name is.
+static Object* gpui_squad_mute = NULL;
+static bool gpui_squad_guard_on = false;
+// What the cursor is pinned to on the map -- the critter it is on, else its tile -- and where that was on the screen
+// at the last tick (gpui_squad_follow_world).
+static Object* gpui_squad_anchor_obj = NULL;
+static int gpui_squad_anchor_tile = -1;
+static int gpui_squad_anchor_x = 0;
+static int gpui_squad_anchor_y = 0;
+static void gpui_squad_anchor_set();
+
+// WEAPON: the wheel of a companion's weapons, while it is up (owner GPUI_WHEEL_SQUAD_WEAPON).
+static Object* gpui_squad_wpn_who = NULL;
+static Object* gpui_squad_wpn_slot[RADIAL_WHEEL_MAX];
+static int gpui_squad_wpn_armor_seg = -1; // the wheel's armour segment, -1 = none (he cannot wear any)
+static int gpui_squad_wpn_count = 0;
+
+// The marks on the world, in window coordinates, built on the tick (gpui_squad_paint) and drawn by the tile overlay
+// (gpui_squad_overlay), which reads no object. Measured again every tick: in the mode's first 1.5 s the world still
+// moves under them (the slowdown), after it nothing can -- the camera, the scripts and the edge scroll all hold still.
+// One chosen companion's sprite as the renderer draws it this frame (object.cc _obj_render_object): its art, frame and
+// facing, and where that frame's top-left lands on the screen. Kept by value, so a walk frame or a glide that moved on
+// differs in the change test (gpui_squad_paint_marks) and the outline is drawn again round the new one.
+typedef struct GpuiSquadSprite {
+    int fid;
+    int frame;
+    int rotation;
+    int left; // the frame's top-left, window coordinates
+    int top;
+    int width; // the frame's size
+    int height;
+} GpuiSquadSprite;
+
+typedef struct GpuiSquadDraw {
+    int elevation;
+    int outlineCount;
+    GpuiSquadSprite outline[GPUI_SQUAD_MAX]; // every one chosen: the outline round his sprite
+    int outlineColor;
+    int bracket; // corner brackets round bracketBox: the critter under the cursor, else its tile's hex
+    int bracketBox[4]; // left, top, right, bottom
+    int bracketColor;
+} GpuiSquadDraw;
+static GpuiSquadDraw gpui_squad_draw; // what the overlay draws now
+static bool gpui_squad_draw_on = false;
+static GpuiSquadDraw gpui_squad_painted; // what the world was last repainted with -- erased from where it was
+static bool gpui_squad_painted_on = false;
+
+// One word, or the legend, or the compass: a window of its own over the world (MOVE_ON_TOP, never MODAL -- that would
+// read as a menu, gamepad_ui_menu_active -- and never TRANSPARENT, which GNW only honours while it double-buffers).
+typedef struct GpuiSquadText {
+    bool shown; // `win` is ours
+    int win;
+    int x;
+    int y;
+    int w;
+    int h;
+} GpuiSquadText;
+static GpuiSquadText gpui_squad_legend;
+static GpuiSquadText gpui_squad_label;
+static GpuiSquadText gpui_squad_compass;
+static GpuiSquadText gpui_squad_names[GPUI_SQUAD_MAX];
+
+static int gpui_squad_green()
+{
+    return colorTable[(0 << 10) | (31 << 5) | 0]; // the wheels' green (radial_wheel.cc colorTable[992])
+}
+
+static int gpui_squad_red()
+{
+    return colorTable[(31 << 10) | (0 << 5) | 0]; // the blast dots' and the focus chevron's red
+}
+
+// The yellow of a neutral under the LT lock: combat_rt's rt_aim_outline_type_for gives it OUTLINE_TYPE_ITEM, which the
+// engine's outline renderer draws in _colorTable[30632] (object.cc) -- 29, 29, 8 in 5-bit RGB, this very entry.
+static int gpui_squad_yellow()
+{
+    return colorTable[(29 << 10) | (29 << 5) | 8];
+}
+
+static int gpui_squad_grey()
+{
+    return colorTable[(18 << 10) | (18 << 5) | 18];
+}
+
+static int gpui_squad_white()
+{
+    return colorTable[(31 << 10) | (31 << 5) | 31];
+}
+
+static int gpui_squad_outline_color()
+{
+    return colorTable[GPUI_SQUAD_OUTLINE_RGB];
+}
+
+// ATTACK is A's order, and D-pad Up's, on an enemy and -- since 2026-11-14, his „Ano, i na neutrály“ -- on a neutral.
+static bool gpui_squad_on_attackable()
+{
+    return gpui_squad_kind == GPUI_SQUAD_ON_ENEMY || gpui_squad_kind == GPUI_SQUAD_ON_NEUTRAL;
+}
+
+// ATTACK's word and brackets: red on an enemy (the focus chevron's red, as before -- not the LT lock's outline, which
+// the engine cycles through its fire colours), and on a neutral the yellow the LT lock outlines it in
+// (OUTLINE_TYPE_ITEM, gpui_squad_yellow) -- the yellow reads "not fighting you yet", and the order starts that fight.
+static int gpui_squad_attack_color()
+{
+    return gpui_squad_kind == GPUI_SQUAD_ON_NEUTRAL ? gpui_squad_yellow() : gpui_squad_red();
+}
+
+static void gpui_squad_text_hide(GpuiSquadText* t)
+{
+    if (t->shown) {
+        win_delete(t->win);
+        t->shown = false;
+        t->win = -1;
+    }
+}
+
+static void gpui_squad_windows_hide()
+{
+    gpui_squad_text_hide(&gpui_squad_legend);
+    gpui_squad_text_hide(&gpui_squad_label);
+    gpui_squad_text_hide(&gpui_squad_compass);
+    for (int i = 0; i < GPUI_SQUAD_MAX; i++) {
+        gpui_squad_text_hide(&gpui_squad_names[i]);
+    }
+}
+
+// The net under a screen nobody thought of (see GPUI_SQUAD_GUARD_MS): a background process, so it runs inside every
+// screen's own loop. The tick puts the words back once the world runs again -- or closes the mode, if the screen is
+// still up (gpui_squad_mode's `blocked`).
+static void gpui_squad_guard()
+{
+    if (gpui_squad_open && get_time() - gpui_squad_last_tick > GPUI_SQUAD_GUARD_MS) {
+        gpui_squad_windows_hide();
+    }
+}
+
+// The world under a window at (x, y), w x h, into buf -- false when any of it is off the world window (the bar).
+static bool gpui_squad_copy_under(unsigned char* buf, int x, int y, int w, int h)
+{
+    Rect world;
+    if (display_win == -1 || win_get_rect(display_win, &world) != 0) {
+        return false;
+    }
+    const unsigned char* src = win_get_buf(display_win);
+    if (src == NULL || x < world.ulx || y < world.uly || x + w - 1 > world.lrx || y + h - 1 > world.lry) {
+        return false;
+    }
+    int pitch = world.lrx - world.ulx + 1;
+    for (int row = 0; row < h; row++) {
+        memcpy(buf + row * w, src + (y - world.uly + row) * pitch + (x - world.ulx), w);
+    }
+    return true;
+}
+
+// The window for one piece of text, w x h at (x, y) -- moved inside the world window first -- made, moved, or made
+// again for another size, with the world under it as its background. Returns its buffer to draw the words in (then
+// win_draw), or NULL when it cannot be shown.
+static unsigned char* gpui_squad_text_window(GpuiSquadText* t, int x, int y, int w, int h)
+{
+    Rect world;
+    if (display_win == -1 || win_get_rect(display_win, &world) != 0 || w <= 0 || h <= 0
+        || w > world.lrx - world.ulx + 1 || h > world.lry - world.uly + 1) {
+        gpui_squad_text_hide(t);
+        return NULL;
+    }
+    if (x < world.ulx) {
+        x = world.ulx;
+    } else if (x + w - 1 > world.lrx) {
+        x = world.lrx - w + 1;
+    }
+    if (y < world.uly) {
+        y = world.uly;
+    } else if (y + h - 1 > world.lry) {
+        y = world.lry - h + 1;
+    }
+
+    if (t->shown && (t->w != w || t->h != h)) {
+        gpui_squad_text_hide(t);
+    }
+    if (!t->shown) {
+        t->win = win_add(x, y, w, h, colorTable[0], WINDOW_MOVE_ON_TOP);
+        if (t->win == -1) {
+            return NULL;
+        }
+        t->shown = true;
+        t->x = x;
+        t->y = y;
+        t->w = w;
+        t->h = h;
+    } else if (t->x != x || t->y != y) {
+        win_move(t->win, x, y);
+        t->x = x;
+        t->y = y;
+    }
+
+    unsigned char* buf = win_get_buf(t->win);
+    if (buf == NULL || !gpui_squad_copy_under(buf, x, y, w, h)) {
+        return NULL;
+    }
+    return buf;
+}
+
+// One word in the current font, with the bar's shadow, its top-left at (x, y) of a w-wide buffer.
+static void gpui_squad_put_text(unsigned char* buf, int w, int h, int x, int y, const char* text, int color)
+{
+    if (x < 0 || y < 0 || x >= w || y + text_height() > h) {
+        return;
+    }
+    text_to_buf(buf + y * w + x, text, w - x, w, color | FONT_SHADOW);
+}
+
+// A single word centred over (cx, bottom) -- its last row on `bottom` -- in its own window.
+static void gpui_squad_word(GpuiSquadText* t, const char* text, int color, int cx, int bottom)
+{
+    int w = text_width(text) + 1; // + the shadow's column
+    int h = text_height() + 1; // + the shadow's row
+    unsigned char* buf = gpui_squad_text_window(t, cx - w / 2, bottom - h + 1, w, h);
+    if (buf == NULL) {
+        return;
+    }
+    gpui_squad_put_text(buf, w, h, 0, 0, text, color);
+    win_draw(t->win);
+}
+
+// Who the order goes to: every companion (All), or the one chosen.
+static int gpui_squad_chosen(Object** out)
+{
+    if (gpui_squad_who != NULL) {
+        out[0] = gpui_squad_who;
+        return 1;
+    }
+    for (int i = 0; i < gpui_squad_member_count; i++) {
+        out[i] = gpui_squad_members[i];
+    }
+    return gpui_squad_member_count;
+}
+
+static void gpui_squad_who_text(char* out, size_t size)
+{
+    if (gpui_squad_who == NULL) {
+        snprintf(out, size, "all");
+    } else {
+        snprintf(out, size, "%d", gpui_squad_who->id);
+    }
+}
+
+// The critter whose sprite box holds the screen point (x, y), or NULL -- the one in front where two overlap (the lower
+// box: the engine draws the rows down the screen in order). A box, not the sprite's pixels: a thumb on a stick needs the
+// sprite's whole frame to land on it, the same box the LT lock and the mouse aim measure from (obj_bound).
+static Object* gpui_squad_critter_at(int x, int y)
+{
+    Object** list = NULL;
+    int count = obj_create_list(-1, map_elevation, OBJ_TYPE_CRITTER, &list);
+    Object* best = NULL;
+    int bestFront = 0;
+    int bestDist = 0;
+    for (int i = 0; i < count; i++) {
+        Object* obj = list[i];
+        if (obj == NULL || (obj->flags & OBJECT_HIDDEN) != 0 || critter_is_dead(obj)) {
+            continue;
+        }
+        Rect b;
+        obj_bound(obj, &b);
+        if (x < b.ulx || x > b.lrx || y < b.uly || y > b.lry) {
+            continue;
+        }
+        int dist = abs((b.ulx + b.lrx) / 2 - x) + abs((b.uly + b.lry) / 2 - y);
+        if (best == NULL || b.lry > bestFront || (b.lry == bestFront && dist < bestDist)) {
+            best = obj;
+            bestFront = b.lry;
+            bestDist = dist;
+        }
+    }
+    if (list != NULL) {
+        obj_delete_list(list);
+    }
+    return best;
+}
+
+// The middle of a tile's hex on the screen (the engine's own +16, +8).
+static bool gpui_squad_tile_centre(int tile, int* x, int* y)
+{
+    if (tile < 0 || tile_coord(tile, x, y, map_elevation) != 0) {
+        return false;
+    }
+    *x += 16;
+    *y += 8;
+    return true;
+}
+
+// What the cursor is on, and whether A's order can be given there (the word's colour). Asked when the cursor moves,
+// who changes, or the mode opens; GO's reach once the cursor has rested on its tile (GPUI_SQUAD_REACH_SETTLE_MS). A
+// critter under it first -- whatever it is, even one with no order (a neutral a roof hides): its box is what the
+// cursor is on --, else a free tile on this floor is GO's ground, else nothing.
+static void gpui_squad_classify(bool moved)
+{
+    int x = (int)gpui_squad_cx;
+    int y = (int)gpui_squad_cy;
+    int tile = tile_num(x, y, map_elevation);
+    if (tile != gpui_squad_tile) {
+        gpui_squad_tile = tile;
+        gpui_squad_tile_since = get_time();
+    }
+    if (moved) {
+        gpui_squad_on = gpui_squad_critter_at(x, y);
+    }
+
+    int kind = GPUI_SQUAD_ON_NONE;
+    if (gpui_squad_on != NULL) {
+        switch (combat_rt_squad_kind(gpui_squad_on)) {
+        case COMBAT_RT_SQUAD_KIND_ENEMY:
+            kind = GPUI_SQUAD_ON_ENEMY;
+            break;
+        case COMBAT_RT_SQUAD_KIND_NEUTRAL:
+            kind = GPUI_SQUAD_ON_NEUTRAL;
+            break;
+        case COMBAT_RT_SQUAD_KIND_DUDE:
+            kind = GPUI_SQUAD_ON_DUDE;
+            break;
+        case COMBAT_RT_SQUAD_KIND_COMPANION:
+            kind = GPUI_SQUAD_ON_COMPANION;
+            break;
+        }
+    } else if (tile >= 0 && combat_rt_squad_tile_free(tile)) {
+        kind = GPUI_SQUAD_ON_GROUND;
+    }
+
+    bool ok = false;
+    switch (kind) {
+    case GPUI_SQUAD_ON_ENEMY:
+    case GPUI_SQUAD_ON_NEUTRAL:
+        ok = true;
+        break;
+    case GPUI_SQUAD_ON_DUDE:
+        ok = combat_rt_squad_healer(gpui_squad_who, NULL) != NULL;
+        break;
+    case GPUI_SQUAD_ON_COMPANION: {
+        Object* weapons[RADIAL_WHEEL_MAX];
+        ok = combat_rt_squad_weapons(gpui_squad_on, weapons, RADIAL_WHEEL_MAX - 1) > 0;
+        break;
+    }
+    case GPUI_SQUAD_ON_GROUND:
+        // Green until the pathfinder has had its say: a sweep across the map asks it nothing.
+        if (tile != gpui_squad_reach_tile || gpui_squad_who != gpui_squad_reach_who) {
+            if (get_time() - gpui_squad_tile_since >= GPUI_SQUAD_REACH_SETTLE_MS) {
+                gpui_squad_reach = combat_rt_squad_can_reach(gpui_squad_who, tile);
+                gpui_squad_reach_tile = tile;
+                gpui_squad_reach_who = gpui_squad_who;
+                trace_event(TRACE_INPUT, "squad-reach", "tile=%d who=%d reach=%d", tile,
+                    gpui_squad_who != NULL ? gpui_squad_who->id : -1, gpui_squad_reach ? 1 : 0);
+            }
+            ok = true;
+        } else {
+            ok = gpui_squad_reach;
+        }
+        break;
+    }
+
+    // Traced when what it is on changes, not every tile a sweep crosses (the rest is traced when the stick lets go).
+    static Object* lastOn = NULL;
+    static int lastKind = -1;
+    static bool lastOk = false;
+    if (gpui_squad_on != lastOn || kind != lastKind || ok != lastOk) {
+        lastOn = gpui_squad_on;
+        lastKind = kind;
+        lastOk = ok;
+        trace_event(TRACE_INPUT, "squad-cursor", "on kind=%s ok=%d obj=%d pid=%d tile=%d x=%d y=%d",
+            gpui_squad_kind_names[kind], ok ? 1 : 0, gpui_squad_on != NULL ? gpui_squad_on->id : -1,
+            gpui_squad_on != NULL ? gpui_squad_on->pid : -1, tile, x, y);
+    }
+    gpui_squad_kind = kind;
+    gpui_squad_ok = ok;
+}
+
+// The members, again, every tick: in the slowdown they still move (nearest first may change), and once the world holds
+// still a companion the mode chose can still drop out (a load, a script).
+// One chosen who is not among them any more hands "who" back to All.
+static void gpui_squad_refresh_members()
+{
+    gpui_squad_member_count = combat_rt_squad_members(gpui_squad_members, GPUI_SQUAD_MAX);
+    if (gpui_squad_who != NULL) {
+        bool still = false;
+        for (int i = 0; i < gpui_squad_member_count && !still; i++) {
+            still = gpui_squad_members[i] == gpui_squad_who;
+        }
+        if (!still) {
+            trace_event(TRACE_INPUT, "squad-who", "who=all why=gone");
+            gpui_squad_who = NULL;
+        }
+    }
+    if (gpui_squad_mute != NULL) {
+        bool still = false;
+        for (int i = 0; i < gpui_squad_member_count && !still; i++) {
+            still = gpui_squad_members[i] == gpui_squad_mute;
+        }
+        if (!still) {
+            gpui_squad_mute = NULL;
+        }
+    }
+}
+
+// --- the marks on the world ---
+
+// Where the renderer draws `c` this frame (object.cc _obj_render_object): its art, frame and facing, the frame's size,
+// and its top-left on the screen -- the tile's spot + 16, 8, the art's shift for that facing, the critter's own x, y
+// and the smooth-movement glide (anim_smooth_offset, which obj_bound adds the same way). On the tick only: it reads the
+// critter. False when nothing of it is drawn -- hidden, off the map, another floor -- or its art cannot be had.
+static bool gpui_squad_sprite_of(Object* c, GpuiSquadSprite* s)
+{
+    if (c == NULL || c->tile == -1 || c->elevation != map_elevation || (c->flags & OBJECT_HIDDEN) != 0) {
+        return false;
+    }
+    CacheEntry* handle;
+    Art* art = art_ptr_lock(c->fid, &handle);
+    if (art == NULL) {
+        return false;
+    }
+    int w = art_frame_width(art, c->frame, c->rotation);
+    int h = art_frame_length(art, c->frame, c->rotation);
+    int shiftX = 0;
+    int shiftY = 0;
+    if (w > 0 && h > 0) {
+        // The facing is a valid one, then (art.cc artGetFrame refuses any other).
+        shiftX = art->xOffsets[c->rotation];
+        shiftY = art->yOffsets[c->rotation];
+    }
+    art_ptr_unlock(handle);
+    int x;
+    int y;
+    if (w <= 0 || h <= 0 || tile_coord(c->tile, &x, &y, c->elevation) != 0) {
+        return false;
+    }
+    int glideX;
+    int glideY;
+    anim_smooth_offset(c, &glideX, &glideY);
+    x += 16 + shiftX + c->x + glideX;
+    y += 8 + shiftY + c->y + glideY;
+    s->fid = c->fid;
+    s->frame = c->frame;
+    s->rotation = c->rotation;
+    s->left = x - w / 2;
+    s->top = y - (h - 1);
+    s->width = w;
+    s->height = h;
+    return true;
+}
+
+// A solid pixel of a frame's data (index 0 is see-through; outside the frame is too).
+static inline bool gpui_squad_solid(const unsigned char* data, int w, int h, int x, int y)
+{
+    return x >= 0 && y >= 0 && x < w && y < h && data[y * w + x] != 0;
+}
+
+// The outline round one sprite, 1 px: every see-through pixel of its frame, or of the ring just outside it, that has a
+// solid one above, below, left or right of it -- the pixels the engine's own outline takes (object.cc
+// objectDrawOutline), clipped to `clip`. The art is locked by its fid (the art cache): the overlay never reads the
+// critter, only what the tick measured -- and never its outline field, which vanilla's combat outlines and the LT lock
+// own (and a save keeps). Drawn last, so over everything, as the engine's outlines are.
+static void gpui_squad_outline(Rect* clip, const GpuiSquadSprite* s, int color)
+{
+    int l = s->left - 1;
+    int t = s->top - 1;
+    int r = s->left + s->width;
+    int b = s->top + s->height;
+    if (l < clip->ulx) {
+        l = clip->ulx;
+    }
+    if (t < clip->uly) {
+        t = clip->uly;
+    }
+    if (r > clip->lrx) {
+        r = clip->lrx;
+    }
+    if (b > clip->lry) {
+        b = clip->lry;
+    }
+    if (l > r || t > b) {
+        return;
+    }
+
+    CacheEntry* handle;
+    Art* art = art_ptr_lock(s->fid, &handle);
+    if (art == NULL) {
+        return;
+    }
+    const unsigned char* data = art_frame_data(art, s->frame, s->rotation);
+    int w = s->width;
+    int h = s->height;
+    if (data != NULL && art_frame_width(art, s->frame, s->rotation) == w
+        && art_frame_length(art, s->frame, s->rotation) == h) {
+        for (int y = t; y <= b; y++) {
+            int fy = y - s->top;
+            for (int x = l; x <= r; x++) {
+                int fx = x - s->left;
+                if (!gpui_squad_solid(data, w, h, fx, fy)
+                    && (gpui_squad_solid(data, w, h, fx - 1, fy) || gpui_squad_solid(data, w, h, fx + 1, fy)
+                        || gpui_squad_solid(data, w, h, fx, fy - 1) || gpui_squad_solid(data, w, h, fx, fy + 1))) {
+                    tile_overlay_line(clip, x, y, x, y, color);
+                }
+            }
+        }
+    }
+    art_ptr_unlock(handle);
+}
+
+static void gpui_squad_brackets(Rect* clip, const int* b, int color)
+{
+    int l = b[0];
+    int t = b[1];
+    int r = b[2];
+    int bt = b[3];
+    int a = GPUI_SQUAD_BRACKET;
+    tile_overlay_line(clip, l, t, l + a, t, color);
+    tile_overlay_line(clip, l, t, l, t + a, color);
+    tile_overlay_line(clip, r, t, r - a, t, color);
+    tile_overlay_line(clip, r, t, r, t + a, color);
+    tile_overlay_line(clip, l, bt, l + a, bt, color);
+    tile_overlay_line(clip, l, bt, l, bt - a, color);
+    tile_overlay_line(clip, r, bt, r - a, bt, color);
+    tile_overlay_line(clip, r, bt, r, bt - a, color);
+}
+
+// combat_rt's world overlay calls this last (combat_rt_set_squad_mode_hooks), for every repainted rect: the outlines,
+// then the brackets on top. Reads no object -- only what the tick measured, and the art it names.
+static void gpui_squad_overlay(Rect* rect, int elevation)
+{
+    if (!gpui_squad_draw_on || elevation != gpui_squad_draw.elevation) {
+        return;
+    }
+    const GpuiSquadDraw* d = &gpui_squad_draw;
+    for (int i = 0; i < d->outlineCount; i++) {
+        gpui_squad_outline(rect, &(d->outline[i]), d->outlineColor);
+    }
+    if (d->bracket) {
+        gpui_squad_brackets(rect, d->bracketBox, d->bracketColor);
+    }
+}
+
+static void gpui_squad_refresh_box(int l, int t, int r, int b, int elevation)
+{
+    Rect rect;
+    rect.ulx = l;
+    rect.uly = t;
+    rect.lrx = r;
+    rect.lry = b;
+    tile_refresh_rect(&rect, elevation);
+}
+
+// Repaints the world wherever `d` lies -- the overlay then draws what gpui_squad_draw holds now. An outline's box is
+// its frame and the 1 px ring round it; a bracket's, each of its four corners.
+static void gpui_squad_refresh(const GpuiSquadDraw* d)
+{
+    for (int i = 0; i < d->outlineCount; i++) {
+        const GpuiSquadSprite* s = &(d->outline[i]);
+        gpui_squad_refresh_box(s->left - 1, s->top - 1, s->left + s->width, s->top + s->height, d->elevation);
+    }
+    if (d->bracket) {
+        const int* b = d->bracketBox;
+        int a = GPUI_SQUAD_BRACKET + 1;
+        gpui_squad_refresh_box(b[0] - 1, b[1] - 1, b[0] + a, b[1] + a, d->elevation);
+        gpui_squad_refresh_box(b[2] - a, b[1] - 1, b[2] + 1, b[1] + a, d->elevation);
+        gpui_squad_refresh_box(b[0] - 1, b[3] - a, b[0] + a, b[3] + 1, d->elevation);
+        gpui_squad_refresh_box(b[2] - a, b[3] - a, b[2] + 1, b[3] + 1, d->elevation);
+    }
+}
+
+// The marks for this frame. Only when they change is the world repainted -- where they were and where they are now.
+static void gpui_squad_paint_marks(Object** chosen, int chosenCount)
+{
+    GpuiSquadDraw d;
+    memset(&d, 0, sizeof(d)); // compared whole below: no stray padding
+    d.elevation = map_elevation;
+
+    int green = gpui_squad_green();
+    int grey = gpui_squad_grey();
+
+    // Every one chosen: the outline round his sprite, as it is drawn this frame.
+    d.outlineColor = gpui_squad_outline_color();
+    for (int i = 0; i < chosenCount && d.outlineCount < GPUI_SQUAD_MAX; i++) {
+        if (gpui_squad_sprite_of(chosen[i], &(d.outline[d.outlineCount]))) {
+            d.outlineCount++;
+        }
+    }
+
+    // ATTACK: red round an enemy, yellow round a neutral (gpui_squad_attack_color).
+    int wordColor = gpui_squad_on_attackable() ? gpui_squad_attack_color() : (gpui_squad_ok ? green : grey);
+
+    // Corner brackets round what the cursor is on: the critter's sprite, else its tile's hex -- GO's spot, green where
+    // GO can be given, grey where nothing can be ordered. One or the other, never both, so they cannot collide.
+    if (gpui_squad_on != NULL) {
+        Rect b;
+        obj_bound(gpui_squad_on, &b);
+        d.bracket = 1;
+        d.bracketBox[0] = b.ulx - GPUI_SQUAD_BRACKET_GAP;
+        d.bracketBox[1] = b.uly - GPUI_SQUAD_BRACKET_GAP;
+        d.bracketBox[2] = b.lrx + GPUI_SQUAD_BRACKET_GAP;
+        d.bracketBox[3] = b.lry + GPUI_SQUAD_BRACKET_GAP;
+        d.bracketColor = gpui_squad_kind == GPUI_SQUAD_ON_NONE ? grey : wordColor;
+    } else if (gpui_squad_tile >= 0) {
+        int x;
+        int y;
+        if (tile_coord(gpui_squad_tile, &x, &y, map_elevation) == 0) {
+            // The engine's grid hex: 32 x 16 from its tile's spot (tile.cc _tile_grid).
+            d.bracket = 1;
+            d.bracketBox[0] = x - GPUI_SQUAD_BRACKET_GAP;
+            d.bracketBox[1] = y - GPUI_SQUAD_BRACKET_GAP;
+            d.bracketBox[2] = x + 31 + GPUI_SQUAD_BRACKET_GAP;
+            d.bracketBox[3] = y + 15 + GPUI_SQUAD_BRACKET_GAP;
+            d.bracketColor = gpui_squad_kind == GPUI_SQUAD_ON_GROUND && gpui_squad_ok ? green : grey;
+        }
+    }
+
+    if (!gpui_squad_painted_on || memcmp(&d, &gpui_squad_painted, sizeof(d)) != 0) {
+        gpui_squad_draw = d;
+        gpui_squad_draw_on = true;
+        if (gpui_squad_painted_on) {
+            gpui_squad_refresh(&gpui_squad_painted); // erased where it was (the overlay draws the new marks there)
+        }
+        gpui_squad_refresh(&d);
+        gpui_squad_painted = d;
+        gpui_squad_painted_on = true;
+    }
+}
+
+// --- the words ---
+
+// "LB RB All   A Heal me   X Hold fire   Y No healing   B Back" (his preview of 2026-11-13) across the top-left of the
+// world, in the bar's badges (dark pill or disc, gold letter) with the mock-up's light words; who in the names' green;
+// A's word grey where it cannot be given ("A Go" on free ground nobody chosen can get to, "A Order" on anything else).
+// Y only while the medic beat is on (combat_rt_medic_beat_enabled). With a companion's weapon wheel up: "A Pick
+// B Back". The longest it gets -- "Pariah Dog", "Open fire", "Heal me again" -- is about 430 px, inside even a 640-wide
+// view.
+static void gpui_squad_paint_legend(bool wheel)
+{
+    const int gap = 9; // between one button's words and the next button
+    const int badge = 17; // a disc or a two-letter pill, rim included (interface.cc pad_badge_*)
+    int lineH = text_height();
+
+    char who[40];
+    snprintf(who, sizeof(who), "%s", gpui_squad_who != NULL ? object_name(gpui_squad_who) : "All");
+    const char* aWord = "Pick";
+    bool aOk = true;
+    if (!wheel) {
+        switch (gpui_squad_kind) {
+        case GPUI_SQUAD_ON_ENEMY:
+        case GPUI_SQUAD_ON_NEUTRAL:
+            aWord = "Attack";
+            break;
+        case GPUI_SQUAD_ON_GROUND:
+            aWord = "Go";
+            break;
+        case GPUI_SQUAD_ON_DUDE:
+            aWord = "Heal me";
+            break;
+        case GPUI_SQUAD_ON_COMPANION:
+            aWord = "Equip"; // weapon or armour (the wheel, 2026-11-17)
+            break;
+        default:
+            aWord = "Order";
+            break;
+        }
+        aOk = gpui_squad_kind != GPUI_SQUAD_ON_NONE && gpui_squad_ok;
+    }
+    const char* xWord = combat_rt_squad_holds_fire(gpui_squad_who) ? "Open fire" : "Hold fire";
+    // Y: their healing of him, asked afresh every paint as X's is -- LB / RB change who, and the party dialogue's line
+    // flips the same state between two openings.
+    bool yShown = !wheel && combat_rt_medic_beat_enabled();
+    const char* yWord = combat_rt_squad_medic_off(gpui_squad_who) ? "Heal me again" : "No healing";
+
+    int w = 0;
+    if (!wheel) {
+        w += badge + 1 + badge + 4 + text_width(who) + gap;
+    }
+    w += badge + 3 + text_width(aWord) + gap;
+    if (!wheel) {
+        w += badge + 3 + text_width("Next companion") + gap;
+        w += badge + 3 + text_width(xWord) + gap;
+    }
+    if (yShown) {
+        w += badge + 3 + text_width(yWord) + gap;
+    }
+    if (!wheel) {
+        w += badge + 3 + text_width("Keep distance") + gap;
+    }
+    w += badge + 3 + text_width("Back") + 1;
+    int h = badge;
+
+    Rect world;
+    if (display_win == -1 || win_get_rect(display_win, &world) != 0) {
+        return;
+    }
+    unsigned char* buf = gpui_squad_text_window(&gpui_squad_legend, world.ulx + 4, world.uly + 4, w, h);
+    if (buf == NULL) {
+        return;
+    }
+
+    int cy = badge / 2;
+    int ty = cy - lineH / 2;
+    int x = 0;
+    int white = gpui_squad_white();
+    if (!wheel) {
+        intface_pad_pill(buf, w, w, h, x + badge / 2, cy, "LB");
+        x += badge + 1;
+        intface_pad_pill(buf, w, w, h, x + badge / 2, cy, "RB");
+        x += badge + 4;
+        gpui_squad_put_text(buf, w, h, x, ty, who, gpui_squad_green());
+        x += text_width(who) + gap;
+    }
+    intface_pad_face(buf, w, w, h, x + badge / 2, cy, 'A');
+    x += badge + 3;
+    gpui_squad_put_text(buf, w, h, x, ty, aWord, aOk ? white : gpui_squad_grey());
+    x += text_width(aWord) + gap;
+    // R3, the right stick's click: "RS", the way the bar's Skilldex badge spells the left one (interface.cc "LS"). The
+    // jump to the next companion sits by A, whose target it picks.
+    if (!wheel) {
+        intface_pad_pill(buf, w, w, h, x + badge / 2, cy, "RS");
+        x += badge + 3;
+        gpui_squad_put_text(buf, w, h, x, ty, "Next companion", white);
+        x += text_width("Next companion") + gap;
+    }
+    if (!wheel) {
+        intface_pad_face(buf, w, w, h, x + badge / 2, cy, 'X');
+        x += badge + 3;
+        gpui_squad_put_text(buf, w, h, x, ty, xWord, white);
+        x += text_width(xWord) + gap;
+    }
+    if (yShown) {
+        intface_pad_face(buf, w, w, h, x + badge / 2, cy, 'Y');
+        x += badge + 3;
+        gpui_squad_put_text(buf, w, h, x, ty, yWord, white);
+        x += text_width(yWord) + gap;
+    }
+    // L3, the left stick's click: "LS", as on the bar's Skilldex badge.
+    if (!wheel) {
+        intface_pad_pill(buf, w, w, h, x + badge / 2, cy, "LS");
+        x += badge + 3;
+        gpui_squad_put_text(buf, w, h, x, ty, "Keep distance", white);
+        x += text_width("Keep distance") + gap;
+    }
+    intface_pad_face(buf, w, w, h, x + badge / 2, cy, 'B');
+    x += badge + 3;
+    gpui_squad_put_text(buf, w, h, x, ty, "Back", white);
+    win_draw(gpui_squad_legend.win);
+}
+
+// A small D-pad in the badges' gold, the middle of the compass.
+static void gpui_squad_cross(unsigned char* buf, int w, int h, int cx, int cy)
+{
+    int gold = colorTable[(23 << 10) | (19 << 5) | 5];
+    int rim = colorTable[(2 << 10) | (2 << 5) | 2];
+    for (int pass = 0; pass < 2; pass++) {
+        int color = pass == 0 ? rim : gold;
+        int grow = pass == 0 ? 1 : 0;
+        for (int dy = -3 - grow; dy <= 3 + grow; dy++) {
+            for (int dx = -3 - grow; dx <= 3 + grow; dx++) {
+                bool arm = (abs(dx) <= grow && abs(dy) <= 3 + grow) || (abs(dy) <= grow && abs(dx) <= 3 + grow);
+                int px = cx + dx;
+                int py = cy + dy;
+                if (arm && px >= 0 && py >= 0 && px < w && py < h) {
+                    buf[py * w + px] = (unsigned char)color;
+                }
+            }
+        }
+    }
+}
+
+// Whether the w x h box at (x, y) would cover the dude's or one chosen companion's sprite (the compass steps aside).
+static bool gpui_squad_covers_someone(int x, int y, int w, int h, Object** chosen, int chosenCount)
+{
+    for (int i = -1; i < chosenCount; i++) {
+        Object* c = i < 0 ? obj_dude : chosen[i];
+        if (c == NULL || c == gpui_squad_on || c->tile == -1) {
+            continue;
+        }
+        Rect b;
+        obj_bound(c, &b);
+        if (x <= b.lrx && x + w - 1 >= b.ulx && y <= b.lry && y + h - 1 >= b.uly) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Design B's four for who, beside the cursor (the mock-up's right half): Attack over the cross -- grey unless an enemy
+// or a neutral is under the cursor -- Hold left of it, Charge right, Follow under it. Right of `box`, or left of it
+// near the edge or where the right side would cover the dude or one chosen (his words would sit on a sprite he is
+// giving orders about).
+static void gpui_squad_paint_compass(const Rect* box, Object** chosen, int chosenCount)
+{
+    int lineH = text_height() + 1;
+    const int cross = 9;
+    const int gap = 2;
+    int wAttack = text_width("Attack");
+    int wHold = text_width("Hold");
+    int wCharge = text_width("Charge");
+    int wFollow = text_width("Follow");
+    int cx = wHold + gap + cross / 2; // the cross's middle
+    int w = wHold + gap + cross + gap + wCharge + 1;
+    if (cx + wAttack / 2 + 1 > w) {
+        w = cx + wAttack / 2 + 1;
+    }
+    if (cx + wFollow / 2 + 1 > w) {
+        w = cx + wFollow / 2 + 1;
+    }
+    int h = lineH * 3;
+
+    Rect world;
+    if (display_win == -1 || win_get_rect(display_win, &world) != 0) {
+        return;
+    }
+    int y = (box->uly + box->lry) / 2 - h / 2;
+    int x = box->lrx + 8;
+    int left = box->ulx - 8 - w;
+    if (x + w - 1 > world.lrx
+        || (left >= world.ulx && gpui_squad_covers_someone(x, y, w, h, chosen, chosenCount)
+            && !gpui_squad_covers_someone(left, y, w, h, chosen, chosenCount))) {
+        x = left;
+    }
+    unsigned char* buf = gpui_squad_text_window(&gpui_squad_compass, x, y, w, h);
+    if (buf == NULL) {
+        return;
+    }
+    int white = gpui_squad_white();
+    gpui_squad_put_text(buf, w, h, cx - wAttack / 2, 0, "Attack",
+        gpui_squad_on_attackable() ? white : gpui_squad_grey());
+    gpui_squad_put_text(buf, w, h, 0, lineH, "Hold", white);
+    gpui_squad_cross(buf, w, h, cx, lineH + lineH / 2 - 1);
+    gpui_squad_put_text(buf, w, h, wHold + gap + cross + gap, lineH, "Charge", white);
+    gpui_squad_put_text(buf, w, h, cx - wFollow / 2, lineH * 2, "Follow", white);
+    win_draw(gpui_squad_compass.win);
+}
+
+// Every word of the mode for this frame: the legend, the names over who, the order's word over the target and the
+// compass beside it. Each window takes the world under it as its background, so this runs after the marks were painted.
+static void gpui_squad_paint_words(Object** chosen, int chosenCount)
+{
+    int oldFont = text_curr();
+    text_font(101); // the prompt word's font
+    bool wheel = gpui_squad_wpn_who != NULL;
+    gpui_squad_paint_legend(wheel);
+
+    // The names, green, over every one chosen -- not over one whose refusal is floating there.
+    int nameTop[GPUI_SQUAD_MAX];
+    for (int i = 0; i < GPUI_SQUAD_MAX; i++) {
+        nameTop[i] = INT_MAX;
+        if (i >= chosenCount || chosen[i] == gpui_squad_mute) {
+            gpui_squad_text_hide(&gpui_squad_names[i]);
+            continue;
+        }
+        Rect b;
+        obj_bound(chosen[i], &b);
+        gpui_squad_word(&gpui_squad_names[i], object_name(chosen[i]), gpui_squad_green(), (b.ulx + b.lrx) / 2, b.uly - 2);
+        if (gpui_squad_names[i].shown) {
+            nameTop[i] = gpui_squad_names[i].y;
+        }
+    }
+
+    // The order's word over what the cursor is on (over its name when that is one chosen), and the compass beside it --
+    // beside the tile's hex too (GO's on free ground; no word where nothing can be ordered).
+    Rect box;
+    bool haveBox = false;
+    if (gpui_squad_on != NULL) {
+        obj_bound(gpui_squad_on, &box);
+        haveBox = true;
+    } else if (gpui_squad_tile >= 0) {
+        int x;
+        int y;
+        if (tile_coord(gpui_squad_tile, &x, &y, map_elevation) == 0) {
+            box.ulx = x;
+            box.uly = y;
+            box.lrx = x + 31;
+            box.lry = y + 15;
+            haveBox = true;
+        }
+    }
+    const char* word = NULL;
+    switch (gpui_squad_kind) {
+    case GPUI_SQUAD_ON_ENEMY:
+    case GPUI_SQUAD_ON_NEUTRAL:
+        word = "ATTACK";
+        break;
+    case GPUI_SQUAD_ON_GROUND:
+        word = "GO";
+        break;
+    case GPUI_SQUAD_ON_DUDE:
+        word = "HEAL ME";
+        break;
+    case GPUI_SQUAD_ON_COMPANION:
+        word = "EQUIP"; // the legend's "A Equip": weapon or armour (his „Ano, přepiš“, 2026-11-17; was WEAPON)
+        break;
+    }
+    if (word != NULL && haveBox && !wheel) {
+        int bottom = box.uly - 2;
+        for (int i = 0; i < chosenCount && i < GPUI_SQUAD_MAX; i++) {
+            if (chosen[i] == gpui_squad_on && nameTop[i] != INT_MAX) {
+                bottom = nameTop[i] - 1;
+            }
+        }
+        int color = gpui_squad_on_attackable() ? gpui_squad_attack_color()
+                                               : (gpui_squad_ok ? gpui_squad_green() : gpui_squad_grey());
+        gpui_squad_word(&gpui_squad_label, word, color, (box.ulx + box.lrx) / 2, bottom);
+    } else {
+        gpui_squad_text_hide(&gpui_squad_label);
+    }
+    if (haveBox && !wheel) {
+        gpui_squad_paint_compass(&box, chosen, chosenCount);
+    } else {
+        gpui_squad_text_hide(&gpui_squad_compass);
+    }
+    text_font(oldFont);
+}
+
+static void gpui_squad_paint()
+{
+    Object* chosen[GPUI_SQUAD_MAX];
+    int chosenCount = gpui_squad_chosen(chosen);
+    gpui_squad_paint_marks(chosen, chosenCount);
+    gpui_squad_paint_words(chosen, chosenCount);
+}
+
+// --- open, close, forget ---
+
+// Every way out: the marks are erased (the state first, then the world repainted where they were), the words' windows
+// go, the world moves again (combat_rt at once, the engine's own processes at the tick's gpui_world_hold_sync), and the
+// input epoch moves on -- the hook skipped its button edges while the mode was up, so the A, B, X, Y, D-pad... it took
+// are spent, not fresh presses in the world (the exit wheel's close, gpui_exit_wheel_close): a Y still held is no hand
+// swap on its release and no LT + Y firing mode (gpui_consumed_y).
+static void gpui_squad_weapon_close();
+
+static void gpui_squad_close(const char* why)
+{
+    if (!gpui_squad_open) {
+        return;
+    }
+    gpui_squad_weapon_close();
+    gpui_squad_open = false;
+    gpui_squad_draw_on = false;
+    if (gpui_squad_painted_on) {
+        gpui_squad_refresh(&gpui_squad_painted);
+        gpui_squad_painted_on = false;
+    }
+    gpui_squad_windows_hide();
+    // ...and the whole view once, when the world was held: an order given then cuts a walk under a body whose glide
+    // (Smooth movement) does not tick while the world holds, and the repaint of the cut missed where it was drawn -- a
+    // companion's LT outline stood as a green stroke beside him after an ATTACK (squad-pad-attack, 2026-11-12).
+    if (combat_rt_squad_mode_frozen()) {
+        tile_refresh_display();
+    }
+    combat_rt_squad_mode_set_open(false, why);
+    gamepad_ui_bump_input_epoch();
+    trace_event(TRACE_INPUT, "squad-mode", "close why=%s ms=%u gameTicks=%d", why, elapsed_time(gpui_squad_opened_at),
+        game_time() - gpui_squad_game_at);
+    gpui_squad_on = NULL;
+    gpui_squad_who = NULL;
+    gpui_squad_mute = NULL;
+    gpui_squad_member_count = 0;
+    gpui_squad_anchor_obj = NULL;
+    gpui_squad_anchor_tile = -1;
+}
+
+// combat_rt, before `obj` is freed -- NULL: before every object goes (a map change, a load, a new game, the end). The
+// map going takes the mode with it, without a repaint of a world that is being freed (its view is drawn whole after).
+static void gpui_squad_forget(Object* obj)
+{
+    if (obj == NULL) {
+        if (gpui_squad_open) {
+            gpui_squad_weapon_close();
+            gpui_squad_open = false;
+            gpui_squad_draw_on = false;
+            gpui_squad_painted_on = false;
+            gpui_squad_windows_hide();
+            combat_rt_squad_mode_set_open(false, "map");
+            gamepad_ui_bump_input_epoch();
+            trace_event(TRACE_INPUT, "squad-mode", "close why=map ms=%u", elapsed_time(gpui_squad_opened_at));
+        }
+        gpui_squad_on = NULL;
+        gpui_squad_who = NULL;
+        gpui_squad_mute = NULL;
+        gpui_squad_reach_who = NULL;
+        gpui_squad_reach_tile = -1;
+        gpui_squad_member_count = 0;
+        gpui_squad_wpn_who = NULL;
+        gpui_squad_wpn_count = 0;
+        gpui_squad_anchor_obj = NULL;
+        gpui_squad_anchor_tile = -1;
+        return;
+    }
+    if (gpui_squad_anchor_obj == obj) {
+        gpui_squad_anchor_obj = NULL;
+        gpui_squad_anchor_tile = -1;
+    }
+    for (int i = 0; i < gpui_squad_member_count;) {
+        if (gpui_squad_members[i] == obj) {
+            gpui_squad_members[i] = gpui_squad_members[--gpui_squad_member_count];
+            continue;
+        }
+        i++;
+    }
+    if (gpui_squad_who == obj) {
+        gpui_squad_who = NULL;
+    }
+    if (gpui_squad_on == obj) {
+        gpui_squad_on = NULL;
+        gpui_squad_kind = GPUI_SQUAD_ON_NONE;
+    }
+    if (gpui_squad_mute == obj) {
+        gpui_squad_mute = NULL;
+    }
+    if (gpui_squad_reach_who == obj) {
+        gpui_squad_reach_who = NULL;
+        gpui_squad_reach_tile = -1;
+    }
+    if (gpui_squad_wpn_who == obj) {
+        gpui_squad_weapon_close();
+    }
+    for (int i = 0; i < gpui_squad_wpn_count; i++) {
+        if (gpui_squad_wpn_slot[i] == obj) {
+            gpui_squad_wpn_slot[i] = NULL;
+        }
+    }
+}
+
+// LT + A, from the safe tick (gpui_drain_requests). Refused with a buzz where the world is not his to order in, or
+// while a quick slot's throw is out or a held heal chain runs: their buttons' releases would never reach their hook
+// under the mode (gpui_qs_release), and a drawn grenade would stay drawn.
+static void gpui_squad_open_mode()
+{
+    if (gpui_squad_open) {
+        return;
+    }
+    const char* refused = NULL;
+    if (obj_dude == NULL || gpui_dude_down()) {
+        refused = "dude";
+    } else if (radial_wheel_is_open()) {
+        refused = "wheel";
+    } else if (gamepad_ui_menu_active() || inven_any_open() || dialog_active() || !intface_is_enabled()) {
+        refused = "screen";
+    } else if (gpui_targeting_cursor_armed() || gpui_aim_picker_active()) {
+        refused = "cursor";
+    } else if (gpui_qt_state != GPUI_QT_IDLE || gpui_chain_slot != -1 || gpui_ap_wait_slot != -1) {
+        refused = "busy";
+    } else {
+        gpui_squad_member_count = combat_rt_squad_members(gpui_squad_members, GPUI_SQUAD_MAX);
+        if (gpui_squad_member_count == 0) {
+            refused = "no-companions";
+        }
+    }
+    if (refused != NULL) {
+        gsound_play_sfx_file("iisxxxx1");
+        trace_event(TRACE_INPUT, "squad-mode", "refused why=%s", refused);
+        return;
+    }
+
+    if (!gpui_squad_guard_on) {
+        add_bk_process(gpui_squad_guard, "squad-guard");
+        gpui_squad_guard_on = true;
+    }
+
+    // The cursor starts on the LT-locked target (an enemy or a neutral) when it is on screen, else a few tiles in front
+    // of the dude (where the use-on crosshair parks, gpui_useon_park_cursor). Not the pointer: the engine's cursor is
+    // off while the world holds.
+    Rect world;
+    bool haveWorld = display_win != -1 && win_get_rect(display_win, &world) == 0;
+    const char* start = "ahead";
+    Object* lock = combat_rt_lock_target();
+    bool placed = false;
+    if (lock != NULL && haveWorld && lock->elevation == map_elevation && (lock->flags & OBJECT_HIDDEN) == 0) {
+        Rect b;
+        obj_bound(lock, &b);
+        int x = (b.ulx + b.lrx) / 2;
+        int y = (b.uly + b.lry) / 2;
+        if (x >= world.ulx && x <= world.lrx && y >= world.uly && y <= world.lry) {
+            gpui_squad_cx = (float)x;
+            gpui_squad_cy = (float)y;
+            placed = true;
+            start = "lock";
+        }
+    }
+    if (!placed) {
+        int x;
+        int y;
+        int dest = tile_num_in_direction(obj_dude->tile, obj_dude->rotation, GPUI_USEON_PARK_TILES);
+        if (!gpui_squad_tile_centre(dest, &x, &y) && !gpui_squad_tile_centre(obj_dude->tile, &x, &y)) {
+            x = haveWorld ? (world.ulx + world.lrx) / 2 : 0;
+            y = haveWorld ? (world.uly + world.lry) / 2 : 0;
+        }
+        gpui_squad_cx = (float)x;
+        gpui_squad_cy = (float)y;
+    }
+    if (haveWorld) {
+        gpui_squad_cx = gpui_squad_cx < world.ulx + 2 ? world.ulx + 2 : (gpui_squad_cx > world.lrx - 2 ? world.lrx - 2 : gpui_squad_cx);
+        gpui_squad_cy = gpui_squad_cy < world.uly + 2 ? world.uly + 2 : (gpui_squad_cy > world.lry - 2 ? world.lry - 2 : gpui_squad_cy);
+    }
+
+    // A D-pad direction held now and let go inside the mode must not come back as a tap once it closes.
+    gpui_dpad_forget();
+    gpui_squad_who = NULL;
+    gpui_squad_mute = NULL;
+    gpui_squad_on = NULL;
+    gpui_squad_kind = GPUI_SQUAD_ON_NONE;
+    gpui_squad_tile = -1;
+    gpui_squad_reach_tile = -1;
+    gpui_squad_reach_who = NULL;
+    gpui_squad_a_armed = false;
+    gpui_squad_left_armed = false;
+    gpui_squad_just_opened = true;
+    gpui_squad_moving = false;
+    gpui_squad_last_move = 0;
+    gpui_squad_opened_at = get_time();
+    gpui_squad_last_tick = gpui_squad_opened_at;
+    gpui_squad_game_at = game_time();
+    gpui_squad_wpn_who = NULL;
+    gpui_squad_wpn_count = 0;
+    gpui_squad_painted_on = false;
+    gpui_squad_draw_on = false;
+    gpui_squad_open = true;
+    combat_rt_squad_mode_set_open(true, "lt+a");
+    gpui_squad_classify(true);
+    gpui_squad_anchor_set();
+    // dude= is his tile's hex on the screen (its top-left): where the screen tests aim the stick from.
+    int dudeX = 0;
+    int dudeY = 0;
+    tile_coord(obj_dude->tile, &dudeX, &dudeY, map_elevation);
+    trace_event(TRACE_INPUT, "squad-mode", "open members=%d start=%s x=%d y=%d tile=%d kind=%s dude=%d,%d",
+        gpui_squad_member_count, start, (int)gpui_squad_cx, (int)gpui_squad_cy, gpui_squad_tile,
+        gpui_squad_kind_names[gpui_squad_kind], dudeX, dudeY);
+}
+
+// --- the orders ---
+
+// An order given: a click, and the mode STAYS OPEN for the next one (2026-11-17, his „když dávám rozkazy tak se ukončí
+// režim a musím zase LT+A jak při vybírání equip, tak při L3, atd. je to docela annoying“): only B closes it now -- a
+// companion's wheel goes back to the mode, as its B does. The line the order got ("Keeping my distance.", "Got it.")
+// floats where the speaker's name is, so his name stands aside for it. Refused: the buzz, and it stays open as before;
+// a refusal with words to it (HEAL ME's "No meds.", "You're fine.", GO's "Can't get there.") floats over the nearest
+// one asked, the name aside the same way. X's and Y's refusals have no words: the buzz alone.
+static const char* gpui_squad_order_name(int order);
+
+static bool gpui_squad_given(bool ok, int order, const char* src)
+{
+    if (ok) {
+        gsound_play_sfx_file("ib1p1xx1");
+        if (gpui_squad_wpn_who != NULL) {
+            gpui_squad_weapon_close();
+        }
+        Object* speaker = combat_rt_squad_last_speaker();
+        if (speaker != NULL) {
+            gpui_squad_mute = speaker;
+        }
+        trace_event(TRACE_INPUT, "squad-mode", "stays after=%s order=%s speaker=%d", src,
+            order >= 0 ? gpui_squad_order_name(order) : src, speaker != NULL ? speaker->id : -1);
+        return true;
+    }
+    gsound_play_sfx_file("iisxxxx1");
+    if (order == COMBAT_RT_ORDER_GO || order == COMBAT_RT_ORDER_HEAL_ME) {
+        Object* chosen[GPUI_SQUAD_MAX];
+        if (gpui_squad_chosen(chosen) > 0) {
+            gpui_squad_mute = chosen[0]; // nearest first: the one combat_rt had say it
+        }
+    }
+    return false;
+}
+
+// The trace's name of a COMBAT_RT_ORDER_*, combat_rt's own names in combat_rt's order (combat_rt.h): one entry per
+// order, or the build stops -- a stale list compiles and names every order after a moved one wrong (GO's went
+// 2026-11-13 and came back 2026-11-14).
+static const char* gpui_squad_order_name(int order)
+{
+    static const char* const names[] = { "attack", "follow", "hold", "charge", "go", "hold-fire", "open-fire",
+        "heal-me", "no-healing", "heal-again", "keep-distance" };
+    static_assert((int)(sizeof(names) / sizeof(names[0])) == COMBAT_RT_ORDER_COUNT, "one name per COMBAT_RT_ORDER_*");
+    return order >= 0 && order < (int)(sizeof(names) / sizeof(names[0])) ? names[order] : "?";
+}
+
+// --- WEAPON: a companion's weapon wheel ---
+
+static void gpui_squad_weapon_close()
+{
+    if (radial_wheel_is_open() && gpui_wheel_owner == GPUI_WHEEL_SQUAD_WEAPON) {
+        radial_wheel_close();
+        gpui_wheel_owner = GPUI_WHEEL_NONE;
+        gpui_icons_release();
+    }
+    gpui_squad_wpn_who = NULL;
+    gpui_squad_wpn_count = 0;
+    gpui_squad_wpn_armor_seg = -1;
+}
+
+// The wheel of what `c` can hold (combat_rt_squad_weapons: his art has the frames for it), titled with his name, with
+// "Auto" -- the AI chooses again -- at the top. A gun with no rounds in it or for it is red; A on it still asks, so he
+// says why ("Out of ammo."). False when he can hold nothing at all (a dog, a robot): the caller buzzes.
+// ARMOR (2026-11-17, his „ať je možné si vzít i armour“ → „Přidej do LT+A“): after the weapons, COMBAT CONTROL's "Use
+// best armor" -- the best armour in his pack, named, with its icon; grey "Armor / Nothing better" when he carries none
+// better than what he wears (A asks all the same and he says so). Only for one who can wear armour at all.
+static bool gpui_squad_weapon_open(Object* c)
+{
+    Object* list[RADIAL_WHEEL_MAX - 2];
+    int n = c != NULL ? combat_rt_squad_weapons(c, list, RADIAL_WHEEL_MAX - 2) : 0;
+    bool armorSeg = combat_rt_squad_can_wear_armor(c);
+    if ((n <= 0 && !armorSeg) || radial_wheel_is_open()) {
+        return false;
+    }
+
+    gpui_icons_release();
+    gpui_load_skill_art(); // the digit strip for the rounds in each gun
+
+    RadialSegment segs[RADIAL_WHEEL_MAX];
+    memset(segs, 0, sizeof(segs));
+    segs[0].label = "Auto";
+    segs[0].id = GPUI_SQUAD_WPN_AUTO_ID;
+    segs[0].enabled = true;
+    segs[0].value = -1;
+    segs[0].detail = "AI picks";
+    int pick = combat_rt_squad_weapon_pick(c);
+    for (int i = 0; i < n; i++) {
+        Object* item = list[i];
+        RadialSegment* seg = &segs[1 + i];
+        seg->label = object_name(item);
+        seg->id = i;
+        seg->enabled = combat_rt_squad_weapon_ready(c, item);
+        seg->value = item_w_max_ammo(item) > 0 ? item_w_curr_ammo(item) : -1;
+        gpui_weapon_detail_of(c, item, gpui_detail_buf[1 + i], sizeof(gpui_detail_buf[1 + i]));
+        seg->detail = gpui_detail_buf[1 + i][0] != '\0' ? gpui_detail_buf[1 + i] : NULL;
+        seg->description = object_description(item);
+        gpui_icon_from_pid(segs, 1 + i, item->pid);
+        gpui_squad_wpn_slot[i] = item;
+    }
+    gpui_squad_wpn_count = n;
+
+    int segCount = n + 1;
+    gpui_squad_wpn_armor_seg = -1;
+    Object* bestArmor = armorSeg ? combat_rt_squad_best_armor(c) : NULL;
+    if (armorSeg) {
+        RadialSegment* seg = &segs[segCount];
+        seg->id = GPUI_SQUAD_WPN_ARMOR_ID;
+        seg->value = -1;
+        if (bestArmor != NULL) {
+            seg->label = object_name(bestArmor);
+            seg->detail = "Put on";
+            seg->description = object_description(bestArmor);
+            seg->enabled = true;
+            gpui_icon_from_pid(segs, segCount, bestArmor->pid);
+        } else {
+            seg->label = "Armor";
+            seg->detail = "Nothing better";
+            seg->enabled = false;
+        }
+        gpui_squad_wpn_armor_seg = segCount;
+        segCount++;
+    }
+
+    RadialWheelArt art;
+    radial_wheel_open(segs, segCount, object_name(c), gpui_wheel_art_for_icons(&art, gpui_icons_held), -1, -1, false);
+    if (!radial_wheel_is_open()) {
+        gpui_icons_release();
+        gpui_squad_wpn_count = 0;
+        return false;
+    }
+    gpui_wheel_owner = GPUI_WHEEL_SQUAD_WEAPON;
+    gpui_squad_wpn_who = c;
+    char layout[96];
+    size_t len = 0;
+    layout[0] = '\0';
+    for (int i = 0; i < n && len < sizeof(layout); i++) {
+        int w = snprintf(layout + len, sizeof(layout) - len, "%sseg%d=%d%s", i > 0 ? " " : "", 1 + i, list[i]->pid,
+            segs[1 + i].enabled ? "" : "(dry)");
+        len = w > 0 ? len + (size_t)w : sizeof(layout);
+    }
+    trace_event(TRACE_INPUT, "squad-weapon-wheel", "open id=%d pid=%d weapons=%d pick=%d hand=%d seg0=auto %s armor=%d best=%d", c->id,
+        c->pid, n, pick, inven_right_hand(c) != NULL ? inven_right_hand(c)->pid : -1, layout, gpui_squad_wpn_armor_seg,
+        bestArmor != NULL ? bestArmor->pid : -1);
+    return true;
+}
+
+// One tick of the companion's wheel: both sticks aim it (whichever is pushed further; it opened disarmed -- the right
+// stick was just moving the cursor), A takes what is aimed at, B goes back to the mode with nothing changed.
+static void gpui_squad_weapon_tick(SDL_GameController* pad, bool aEdge, bool bEdge)
+{
+    if (bEdge) {
+        trace_event(TRACE_INPUT, "squad-weapon-wheel", "back");
+        gpui_squad_weapon_close();
+        return;
+    }
+    if (aEdge) {
+        Object* c = gpui_squad_wpn_who;
+        int index = radial_wheel_highlight(); // 0 = Auto, 1.. = the weapons; red ones too (they get their refusal)
+        if (c != NULL && index >= 0 && index == gpui_squad_wpn_armor_seg) {
+            bool ok = combat_rt_squad_wear_best_armor(c);
+            trace_event(TRACE_INPUT, "squad-weapon-wheel", "pick seg=%d armor ok=%d", index, ok ? 1 : 0);
+            if (ok) {
+                gpui_squad_given(true, -1, "armor");
+            } else {
+                gsound_play_sfx_file("iisxxxx1"); // the wheel stays: another pick, or B
+            }
+            return;
+        }
+        Object* item = index >= 1 && index - 1 < gpui_squad_wpn_count ? gpui_squad_wpn_slot[index - 1] : NULL;
+        if (c == NULL || index < 0 || (index >= 1 && item == NULL)) {
+            gsound_play_sfx_file("iisxxxx1");
+            trace_event(TRACE_INPUT, "squad-weapon-wheel", "pick seg=%d none", index);
+            return;
+        }
+        bool ok = combat_rt_squad_set_weapon(c, item);
+        trace_event(TRACE_INPUT, "squad-weapon-wheel", "pick seg=%d wpn=%d ok=%d", index, item != NULL ? item->pid : -1,
+            ok ? 1 : 0);
+        if (ok) {
+            gpui_squad_given(true, -1, "weapon");
+        } else {
+            gsound_play_sfx_file("iisxxxx1"); // the wheel stays: another pick, or B
+        }
+        return;
+    }
+
+    float x = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX) / GPUI_AXIS_MAX;
+    float y = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY) / GPUI_AXIS_MAX;
+    float lx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX) / GPUI_AXIS_MAX;
+    float ly = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY) / GPUI_AXIS_MAX;
+    if (lx * lx + ly * ly > x * x + y * y) {
+        x = lx;
+        y = ly;
+    }
+    radial_wheel_update(x, y);
+}
+
+// --- the cursor ---
+
+// What the cursor is pinned to (gpui_squad_anchor_obj / _tile, declared with the mode's state): in the mode's first
+// 1.5 s the world still moves (the slowdown, combat_rt_squad_mode_set_open) -- a walking critter goes on walking,
+// slower and slower, and the view may still ease. The cursor goes with what it is on, so a stick nudged afterwards
+// starts from it, not from where it used to be.
+static bool gpui_squad_anchor_pos(int* x, int* y)
+{
+    if (gpui_squad_anchor_obj != NULL) {
+        Rect b;
+        obj_bound(gpui_squad_anchor_obj, &b);
+        *x = (b.ulx + b.lrx) / 2;
+        *y = b.lry; // its feet: steadier than the middle of a sprite whose frames differ in size
+        return true;
+    }
+    return gpui_squad_anchor_tile >= 0 && tile_coord(gpui_squad_anchor_tile, x, y, map_elevation) == 0;
+}
+
+// Pinned again to what the cursor is on now (after gpui_squad_classify).
+static void gpui_squad_anchor_set()
+{
+    gpui_squad_anchor_obj = gpui_squad_on;
+    gpui_squad_anchor_tile = gpui_squad_on == NULL ? gpui_squad_tile : -1;
+    if (!gpui_squad_anchor_pos(&gpui_squad_anchor_x, &gpui_squad_anchor_y)) {
+        gpui_squad_anchor_obj = NULL;
+        gpui_squad_anchor_tile = -1;
+    }
+}
+
+// Before the stick moves it: as far as what it is pinned to moved since the last tick (nothing, once the world holds).
+static void gpui_squad_follow_world()
+{
+    int x;
+    int y;
+    if ((gpui_squad_anchor_obj == NULL && gpui_squad_anchor_tile < 0) || !gpui_squad_anchor_pos(&x, &y)
+        || (x == gpui_squad_anchor_x && y == gpui_squad_anchor_y)) {
+        return;
+    }
+    gpui_squad_cx += (float)(x - gpui_squad_anchor_x);
+    gpui_squad_cy += (float)(y - gpui_squad_anchor_y);
+    gpui_squad_anchor_x = x;
+    gpui_squad_anchor_y = y;
+    Rect world;
+    if (display_win != -1 && win_get_rect(display_win, &world) == 0) {
+        gpui_squad_cx = gpui_squad_cx < world.ulx + 2 ? world.ulx + 2 : (gpui_squad_cx > world.lrx - 2 ? world.lrx - 2 : gpui_squad_cx);
+        gpui_squad_cy = gpui_squad_cy < world.uly + 2 ? world.uly + 2 : (gpui_squad_cy > world.lry - 2 ? world.lry - 2 : gpui_squad_cy);
+    }
+}
+
+// The right stick moves it, on the pointer's curve (squared past the dead zone, cursor_speed at full tilt) but by the
+// clock -- a 60th of a second is one of the pointer's frames -- and the left stick does too once it has been back in
+// the centre since the open (it may still be walking when LT + A comes). Whichever is pushed further. Kept on the world.
+static bool gpui_squad_move_cursor(SDL_GameController* pad)
+{
+    unsigned int now = get_time();
+    float scale = gpui_squad_last_move != 0 ? (float)(now - gpui_squad_last_move) / (1000.0f / 60.0f) : 1.0f;
+    if (scale > 3.0f) {
+        scale = 3.0f; // a hitch does not fling it across the screen
+    }
+    gpui_squad_last_move = now;
+
+    float x = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX) / GPUI_AXIS_MAX;
+    float y = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY) / GPUI_AXIS_MAX;
+    float lx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX) / GPUI_AXIS_MAX;
+    float ly = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY) / GPUI_AXIS_MAX;
+    float lmag = sqrtf(lx * lx + ly * ly);
+    if (lmag <= gpui_stick_deadzone) {
+        gpui_squad_left_armed = true;
+    }
+    if (gpui_squad_left_armed && lmag * lmag > x * x + y * y) {
+        x = lx;
+        y = ly;
+    }
+    float mag = sqrtf(x * x + y * y);
+    if (mag <= gpui_stick_deadzone) {
+        if (gpui_squad_moving) {
+            gpui_squad_moving = false;
+            trace_event(TRACE_INPUT, "squad-cursor", "rest tile=%d x=%d y=%d kind=%s", gpui_squad_tile,
+                (int)gpui_squad_cx, (int)gpui_squad_cy, gpui_squad_kind_names[gpui_squad_kind]);
+        }
+        return false;
+    }
+    gpui_squad_moving = true;
+    float t = (mag - gpui_stick_deadzone) / (1.0f - gpui_stick_deadzone);
+    if (t > 1.0f) {
+        t = 1.0f;
+    }
+    float speed = t * t * gpui_cursor_max_speed * scale;
+    float ox = gpui_squad_cx;
+    float oy = gpui_squad_cy;
+    gpui_squad_cx += x / mag * speed;
+    gpui_squad_cy += y / mag * speed;
+
+    Rect world;
+    if (display_win != -1 && win_get_rect(display_win, &world) == 0) {
+        if (gpui_squad_cx < world.ulx + 2) {
+            gpui_squad_cx = (float)(world.ulx + 2);
+        } else if (gpui_squad_cx > world.lrx - 2) {
+            gpui_squad_cx = (float)(world.lrx - 2);
+        }
+        if (gpui_squad_cy < world.uly + 2) {
+            gpui_squad_cy = (float)(world.uly + 2);
+        } else if (gpui_squad_cy > world.lry - 2) {
+            gpui_squad_cy = (float)(world.lry - 2);
+        }
+    }
+    return (int)ox != (int)gpui_squad_cx || (int)oy != (int)gpui_squad_cy;
+}
+
+// R3: THE CURSOR ONTO THE NEXT COMPANION (2026-11-17, his „držím LB+A a zmáčknout R3 tak to bude switchnovat mezi
+// companions, ať na ně nemusím furt ručně najíždět“ → „R3 skáče, Keep distance na L3“). Nearest first, the members'
+// own order (LB / RB's), and round again; the one the cursor is on counts as where it stands, so the first press from
+// anywhere else takes the nearest. Only one the view shows (the cursor stays on the world): the middle of his sprite
+// box, the box the stick's pick measures (gpui_squad_critter_at), and he is what it is on even where a nearer critter's
+// box overlaps his -- A on him is Equip, as if the stick had brought it there. False when none of them is on the screen.
+static bool gpui_squad_jump_next()
+{
+    Rect world;
+    bool haveWorld = display_win != -1 && win_get_rect(display_win, &world) == 0;
+    int at = -1;
+    for (int i = 0; i < gpui_squad_member_count; i++) {
+        if (gpui_squad_members[i] == gpui_squad_on) {
+            at = i;
+        }
+    }
+    for (int step = 1; step <= gpui_squad_member_count; step++) {
+        int index = (at + step) % gpui_squad_member_count;
+        Object* c = gpui_squad_members[index];
+        if (c == NULL || c->tile == -1 || c->elevation != map_elevation || (c->flags & OBJECT_HIDDEN) != 0) {
+            continue;
+        }
+        Rect b;
+        obj_bound(c, &b);
+        int x = (b.ulx + b.lrx) / 2;
+        int y = (b.uly + b.lry) / 2;
+        if (haveWorld && (x < world.ulx + 2 || x > world.lrx - 2 || y < world.uly + 2 || y > world.lry - 2)) {
+            continue;
+        }
+        gpui_squad_cx = (float)x;
+        gpui_squad_cy = (float)y;
+        gpui_squad_on = c;
+        trace_event(TRACE_INPUT, "squad-next", "on=%s id=%d index=%d of=%d x=%d y=%d", object_name(c), c->id, index,
+            gpui_squad_member_count, x, y);
+        return true;
+    }
+    trace_event(TRACE_INPUT, "squad-next", "none on screen of=%d", gpui_squad_member_count);
+    return false;
+}
+
+// --- the driver ---
+
+// Every tick from gamepad_ui_tick, after the other wheels (their guards see this tick's B and Y while the mode is still
+// up) and before the aim picker and the A-hold tracker. Its buttons are its own, sampled every tick, open or not: the
+// hook stands aside while it is up.
+static void gpui_squad_mode(SDL_GameController* pad)
+{
+    static bool prevB = false;
+    static bool prevX = false;
+    static bool prevY = false;
+    static bool prevR3 = false;
+    static bool prevL3 = false;
+    static bool prevLb = false;
+    static bool prevRb = false;
+    static bool prevDir[4] = { false, false, false, false };
+    bool bNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B) != 0;
+    bool xNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_X) != 0;
+    bool yNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_Y) != 0;
+    bool r3Now = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK) != 0;
+    bool l3Now = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_LEFTSTICK) != 0;
+    bool lbNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) != 0;
+    bool rbNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) != 0;
+    static const SDL_GameControllerButton dirButtons[4] = {
+        SDL_CONTROLLER_BUTTON_DPAD_UP,
+        SDL_CONTROLLER_BUTTON_DPAD_DOWN,
+        SDL_CONTROLLER_BUTTON_DPAD_LEFT,
+        SDL_CONTROLLER_BUTTON_DPAD_RIGHT,
+    };
+    bool dirNow[4];
+    bool dirEdge[4];
+    for (int i = 0; i < 4; i++) {
+        dirNow[i] = SDL_GameControllerGetButton(pad, dirButtons[i]) != 0;
+        dirEdge[i] = dirNow[i] && !prevDir[i];
+        prevDir[i] = dirNow[i];
+    }
+    bool bEdge = bNow && !prevB;
+    bool xEdge = xNow && !prevX;
+    bool yEdge = yNow && !prevY;
+    bool r3Edge = r3Now && !prevR3;
+    bool l3Edge = l3Now && !prevL3;
+    bool lbEdge = lbNow && !prevLb;
+    bool rbEdge = rbNow && !prevRb;
+    prevB = bNow;
+    prevX = xNow;
+    prevY = yNow;
+    prevR3 = r3Now;
+    prevL3 = l3Now;
+    prevLb = lbNow;
+    prevRb = rbNow;
+
+    if (!gpui_squad_open) {
+        return;
+    }
+    gpui_squad_last_tick = get_time();
+    // LT's latch is read only when someone asks it; asked every tick while the mode is up, it reads let go as soon as
+    // LT is, and a D-pad tap right after the mode is not taken for LT + D-pad on a stale "held".
+    gamepad_ui_aim_trigger_held();
+
+    bool aNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
+    bool aEdge = gpui_wheel_a_edge && gpui_squad_a_armed;
+    if (!aNow) {
+        gpui_squad_a_armed = true;
+    }
+    if (gpui_squad_just_opened) {
+        // The open's own tick: whatever is down now was down before the mode -- nothing of it is an order.
+        gpui_squad_just_opened = false;
+        bEdge = xEdge = yEdge = lbEdge = rbEdge = aEdge = r3Edge = l3Edge = false;
+        for (int i = 0; i < 4; i++) {
+            dirEdge[i] = false;
+        }
+    }
+
+    const char* blocked = NULL;
+    if (obj_dude == NULL || gpui_dude_down()) {
+        blocked = "dude";
+    } else if (gamepad_ui_menu_active() || inven_any_open() || dialog_active() || !intface_is_enabled()) {
+        blocked = "screen";
+    } else if (combat_rt_script_ui_locked()) {
+        blocked = "scene";
+    }
+    if (blocked != NULL) {
+        gpui_squad_close(blocked);
+        return;
+    }
+
+    gpui_squad_refresh_members();
+    if (gpui_squad_member_count == 0) {
+        gsound_play_sfx_file("iisxxxx1");
+        gpui_squad_close("no-companions");
+        return;
+    }
+
+    // A companion's weapon wheel is up: it has the pad (A, B and the sticks); the rest waits for it.
+    if (gpui_squad_wpn_who != NULL) {
+        if (!radial_wheel_is_open() || gpui_wheel_owner != GPUI_WHEEL_SQUAD_WEAPON) {
+            gpui_squad_weapon_close(); // somebody else closed it
+        } else {
+            gpui_squad_weapon_tick(pad, aEdge, bEdge);
+            if (gpui_squad_open) {
+                gpui_squad_paint();
+            }
+            return;
+        }
+    }
+
+    if (bEdge) {
+        trace_event(TRACE_INPUT, "squad-b", "close");
+        gpui_squad_close("b");
+        return;
+    }
+
+    if (lbEdge || rbEdge) {
+        // All -> the nearest -> ... -> the farthest -> All; LB the other way round.
+        int at = -1; // All
+        for (int i = 0; i < gpui_squad_member_count; i++) {
+            if (gpui_squad_members[i] == gpui_squad_who) {
+                at = i;
+            }
+        }
+        at += rbEdge ? 1 : -1;
+        if (at >= gpui_squad_member_count) {
+            at = -1;
+        } else if (at < -1) {
+            at = gpui_squad_member_count - 1;
+        }
+        gpui_squad_who = at >= 0 ? gpui_squad_members[at] : NULL;
+        gpui_squad_mute = NULL;
+        gsound_play_sfx_file("ib1p1xx1");
+        trace_event(TRACE_INPUT, "squad-who", "who=%s id=%d pid=%d index=%d of=%d", gpui_squad_who != NULL ? object_name(gpui_squad_who) : "all",
+            gpui_squad_who != NULL ? gpui_squad_who->id : -1, gpui_squad_who != NULL ? gpui_squad_who->pid : -1, at,
+            gpui_squad_member_count);
+    }
+
+    gpui_squad_follow_world();
+    bool moved = gpui_squad_move_cursor(pad);
+    bool jumped = false;
+    if (r3Edge) {
+        // ⚠️ SPENT HERE: R3 is the called-shot window in the world, and the aim picker reads it later this same tick
+        // (screen-squad-r3's first run, when R3 was an order that closed the mode). A spent press reads as up until
+        // let go (gpui_button_down).
+        gpui_spent_buttons |= 1u << SDL_CONTROLLER_BUTTON_RIGHTSTICK;
+        jumped = gpui_squad_jump_next();
+        gsound_play_sfx_file(jumped ? "ib1p1xx1" : "iisxxxx1");
+    }
+    // After a jump the cursor is on him whatever box lies in front of his (gpui_squad_jump_next).
+    gpui_squad_classify((moved || lbEdge || rbEdge) && !jumped);
+    gpui_squad_anchor_set();
+
+    char whoText[16];
+    gpui_squad_who_text(whoText, sizeof(whoText));
+
+    // X: hold fire for who -- or open fire, when every one of them already holds it (what the legend says X does).
+    if (xEdge) {
+        int order = combat_rt_squad_holds_fire(gpui_squad_who) ? COMBAT_RT_ORDER_OPEN_FIRE : COMBAT_RT_ORDER_HOLD_FIRE;
+        bool ok = combat_rt_squad_command(gpui_squad_who, order, NULL, -1);
+        trace_event(TRACE_INPUT, "squad-x", "order=%s who=%s ok=%d", gpui_squad_order_name(order), whoText, ok ? 1 : 0);
+        if (gpui_squad_given(ok, order, "x")) {
+            return;
+        }
+    }
+
+    // Y: no healing for who -- or heal me again, when every one of them already keeps his supplies from him (what the
+    // legend says Y does). His pick of 2026-11-13, when GO went: „Y No healing“, after a press „Y Heal me again“. The
+    // party dialogue's own "stop patching me up" (combat_rt_medic_set_treats_player), so its line reads the flip and
+    // the realtime chunk saves it. X's way in everything: a fresh press only (prevY above, none on the open's tick),
+    // given -> the click and the mode closes (its close spends a Y still held, gpui_squad_close, and the Y-hold wheel
+    // stood aside while the mode was up, gpui_weapon_wheel), refused -> the buzz and the mode stays. With the medic
+    // beat switched off there is nothing to switch: no Y in the legend, and the press does nothing at all.
+    if (yEdge && combat_rt_medic_beat_enabled()) {
+        int order = combat_rt_squad_medic_off(gpui_squad_who) ? COMBAT_RT_ORDER_HEAL_AGAIN : COMBAT_RT_ORDER_NO_HEALING;
+        bool ok = combat_rt_squad_command(gpui_squad_who, order, NULL, -1);
+        trace_event(TRACE_INPUT, "squad-y", "order=%s who=%s ok=%d", gpui_squad_order_name(order), whoText, ok ? 1 : 0);
+        if (gpui_squad_given(ok, order, "y")) {
+            return;
+        }
+    }
+
+    // L3: KEEP DISTANCE for who (2026-11-17, his „můžu vicovi říct pomocí LT+A at se drží daleko?“ → „Ano, přidej“; on
+    // R3 first, moved to L3 the same day when R3 became the jump to the next companion) -- the dialogue panel's
+    // Distance "Snipe": they back off from whatever comes nearer than 10 tiles and shoot from there. Not a switch:
+    // FOLLOW / HOLD / CHARGE on the D-pad set the other Distances. X's way otherwise: a fresh press, given -> the click
+    // and the mode closes, refused (a companion whose party.txt has no Snipe) -> the buzz.
+    if (l3Edge) {
+        // Spent as R3 is: L3 is the Skilldex in the world, which a press the order's close leaves down must not open.
+        gpui_spent_buttons |= 1u << SDL_CONTROLLER_BUTTON_LEFTSTICK;
+        bool ok = combat_rt_squad_command(gpui_squad_who, COMBAT_RT_ORDER_KEEP_DISTANCE, NULL, -1);
+        trace_event(TRACE_INPUT, "squad-l3", "order=%s who=%s ok=%d", gpui_squad_order_name(COMBAT_RT_ORDER_KEEP_DISTANCE),
+            whoText, ok ? 1 : 0);
+        if (gpui_squad_given(ok, COMBAT_RT_ORDER_KEEP_DISTANCE, "l3")) {
+            return;
+        }
+    }
+
+    // The D-pad: design B's four, for who -- Up attacks the enemy or the neutral under the cursor (nothing to attack:
+    // the buzz).
+    for (int i = 0; i < 4; i++) {
+        if (!dirEdge[i]) {
+            continue;
+        }
+        static const int orders[4] = {
+            COMBAT_RT_ORDER_ATTACK, // Up
+            COMBAT_RT_ORDER_FOLLOW, // Down
+            COMBAT_RT_ORDER_HOLD, // Left
+            COMBAT_RT_ORDER_CHARGE, // Right
+        };
+        static const char* const dirNames[4] = { "up", "down", "left", "right" };
+        int order = orders[i];
+        bool ok = false;
+        if (order != COMBAT_RT_ORDER_ATTACK || gpui_squad_on_attackable()) {
+            ok = combat_rt_squad_command(gpui_squad_who, order, order == COMBAT_RT_ORDER_ATTACK ? gpui_squad_on : NULL,
+                -1);
+        }
+        trace_event(TRACE_INPUT, "squad-dpad", "dir=%s order=%s who=%s ok=%d", dirNames[i], gpui_squad_order_name(order),
+            whoText, ok ? 1 : 0);
+        if (gpui_squad_given(ok, order, "dpad")) {
+            return;
+        }
+        break; // one direction a tick
+    }
+
+    // A: the order for what the cursor is on. Anything else -- a wall, a hidden neutral, the black past the map -- is
+    // no order: the trace says kind=none order=-, the buzz, and the mode stays.
+    if (aEdge) {
+        bool ok = false;
+        int order = -1;
+        switch (gpui_squad_kind) {
+        case GPUI_SQUAD_ON_ENEMY:
+        case GPUI_SQUAD_ON_NEUTRAL: // the companions start that fight (2026-11-14)
+            order = COMBAT_RT_ORDER_ATTACK;
+            ok = combat_rt_squad_command(gpui_squad_who, order, gpui_squad_on, -1);
+            break;
+        case GPUI_SQUAD_ON_GROUND:
+            order = COMBAT_RT_ORDER_GO;
+            ok = combat_rt_squad_command(gpui_squad_who, order, NULL, gpui_squad_tile);
+            break;
+        case GPUI_SQUAD_ON_DUDE:
+            order = COMBAT_RT_ORDER_HEAL_ME;
+            ok = combat_rt_squad_command(gpui_squad_who, order, NULL, -1);
+            break;
+        case GPUI_SQUAD_ON_COMPANION:
+            if (gpui_squad_weapon_open(gpui_squad_on)) {
+                gsound_play_sfx_file("ib1p1xx1");
+                trace_event(TRACE_INPUT, "squad-a", "kind=companion obj=%d who=%s wheel=1", gpui_squad_on->id, whoText);
+                gpui_squad_paint();
+                return;
+            }
+            break;
+        }
+        trace_event(TRACE_INPUT, "squad-a", "kind=%s order=%s obj=%d tile=%d who=%s ok=%d",
+            gpui_squad_kind_names[gpui_squad_kind], order >= 0 ? gpui_squad_order_name(order) : "-",
+            gpui_squad_on != NULL ? gpui_squad_on->id : -1, gpui_squad_tile, whoText, ok ? 1 : 0);
+        if (gpui_squad_given(ok, order, "a")) {
+            return;
+        }
+    }
+
+    gpui_squad_paint();
+}
+
 // AIMING IS LB (hold = the called-shot window, which binds a part AND puts the weapon slot on its
 // AIMED mode) + RT (attack -- aimed while the slot shows the bullseye). RB is the heal since
 // 2026-10-09. ⚠️ RT IS ONLY EVER THE ATTACK BUTTON: while the picker is up that
@@ -8471,14 +10609,15 @@ static void gpui_aim_wheel(SDL_GameController* pad)
     // R3 = THE CALLED-SHOT WINDOW (2026-10-09). Edge-detected here, above every early return, for
     // the same reason the flag above is: a click read on only some paths is a click from the past.
     static bool prevR3 = false;
-    bool r3Now = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK) != 0;
+    // A spent press reads as up (gpui_button_down): an R3 still held as the bomb's timer window closes opens nothing.
+    bool r3Now = gpui_button_down(pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK);
     bool r3Edge = r3Now && !prevR3;
     prevR3 = r3Now;
 
 
     // Don't run the aim picker while a wheel (skills on LB, drugs on Y, weapons on X, ammo on RB) owns the
-    // shared radial overlay.
-    if (radial_wheel_is_open()) {
+    // shared radial overlay -- nor the called-shot window over the squad command mode (LT + A).
+    if (radial_wheel_is_open() || gpui_squad_open) {
         gpui_aim_picker_close();
         return;
     }
@@ -8686,7 +10825,7 @@ static void gpui_mouse_twitch_filter(int* dx, int* dy)
             }
         }
     } else {
-        if (awake && now - lastMove >= GPUI_MOUSE_SLEEP_MS) {
+        if (awake && now - lastMove >= GPUI_MOUSE_SLEEP_MS && !combat_rt_tb_cursor_on()) {
             awake = false;
         }
         if (!awake && (heldX != 0 || heldY != 0) && now - heldSince > GPUI_MOUSE_WAKE_MS) {
@@ -8744,6 +10883,7 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
     }
 
     SDL_GameControllerUpdate();
+    gpui_spent_refresh(pad); // every loop runs this hook: a spent press let go anywhere is free again
 
     // While a lock-on is held during gameplay, the right stick belongs to the
     // lock (cycle targets) and the cursor is glued to the target by combat_rt, so
@@ -8753,6 +10893,12 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
     bool lockedGameplay = combat_rt_has_lock()
         && !gamepad_ui_menu_active()
         && !inven_any_open();
+
+    // THE SQUAD COMMAND MODE (LT + A) OWNS THE PAD WHILE IT IS UP, as a radial wheel does: its own driver on the tick
+    // reads every button and both sticks (gpui_squad_mode), so nothing below may act on them. Not under a modal that
+    // came up over it (a script's dialogue): that one's own loop never runs the tick that closes the mode, and would
+    // otherwise get no pad at all.
+    bool squadHeld = gpui_squad_open && !gamepad_ui_menu_active() && !dialog_active() && !inven_any_open();
 
     // Right stick -> cursor delta. Magnitude past the deadzone is rescaled to
     // 0..1 and squared so small pushes give fine control and full deflection is
@@ -8768,6 +10914,28 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
     }
     float mag = sqrtf(x * x + y * y);
 
+    // HIS TURN IN A TURN-BASED FIGHT: the stick is the cursor, and so is a real mouse beside the pad (a Steam
+    // Deck's trackpad) -- combat_rt_tb_cursor_on has the rest.
+    bool tbCursor = gpui_tb_cursor_free();
+    static bool tbClickSwallowed = false;
+    static bool tbRealLeftWas = false;
+    if (tbCursor && realMouseMoved) {
+        combat_rt_tb_cursor_wake(false);
+    } else if (tbCursor && realLeftDown && !tbRealLeftWas && !combat_rt_tb_cursor_on() && combat_rt_tb_cursor_over_world()) {
+        // A click with the pointer still hidden would walk him, for AP, to a hex nobody sees: it brings it up.
+        combat_rt_tb_cursor_wake(false);
+        tbClickSwallowed = true;
+    }
+    tbRealLeftWas = realLeftDown;
+    if (!realLeftDown) {
+        tbClickSwallowed = false;
+    } else if (tbClickSwallowed) {
+        *buttons &= ~MOUSE_STATE_LEFT_BUTTON_DOWN;
+    }
+    if (tbCursor && mag > gpui_stick_deadzone) {
+        combat_rt_tb_cursor_wake(true);
+    }
+
     // RIGHT STICK PICKS THE INTERACTABLE, mirroring what it already does for enemies while locked:
     // point at the thing you mean. Without it the prompt only ever offered the nearest-and-highest-
     // priority object, so a shelf beside a door, or one of three corpses, was simply unreachable.
@@ -8782,7 +10950,7 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
     // An ARMED cursor (the rope, a skill) steps between the objects it can be used on, see
     // gpui_tpick_stick; where nothing lies that way it falls through to the free pointer below.
     bool tpickTook = false;
-    if (gpui_targeting_cursor_armed() && !lockedGameplay && !radial_wheel_is_open() && !gpui_self_nav
+    if (gpui_targeting_cursor_armed() && !lockedGameplay && !radial_wheel_is_open() && !squadHeld && !gpui_self_nav
         && !gamepad_ui_menu_active() && !dialog_active() && !inven_any_open()) {
         tpickTook = gpui_tpick_stick(x, y, mag);
     } else if (!gpui_targeting_cursor_armed()) {
@@ -8791,14 +10959,14 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
 
     // Pointing with the stick lights the prompt's target yellow for a moment, one candidate or several
     // (interact_prompt_note_stick, his call 2026-10-17).
-    if (mag > gpui_stick_deadzone && !lockedGameplay && !radial_wheel_is_open() && !gpui_aim_body_on
+    if (mag > gpui_stick_deadzone && !tbCursor && !lockedGameplay && !radial_wheel_is_open() && !squadHeld && !gpui_aim_body_on
         && !gpui_aim_gesture && !gpui_self_nav && !gamepad_ui_menu_active() && !dialog_active()
         && !inven_any_open() && !gpui_targeting_cursor_armed()) {
         interact_prompt_note_stick();
     }
 
     bool ipPickTook = false;
-    if (!lockedGameplay && !radial_wheel_is_open() && !gpui_aim_body_on && !gpui_aim_gesture && !gpui_self_nav
+    if (!tbCursor && !lockedGameplay && !radial_wheel_is_open() && !squadHeld && !gpui_aim_body_on && !gpui_aim_gesture && !gpui_self_nav
         && !gamepad_ui_menu_active() && !dialog_active() && !inven_any_open()
         && !gpui_targeting_cursor_armed()
         && interact_prompt_candidate_count() >= 2) {
@@ -8885,7 +11053,7 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
     }
     lastCursorCallMs = cursorNowMs;
 
-    if (mag > gpui_stick_deadzone && (selfNavCursor || (!inWorld && !gpui_self_nav)) && !ipPickTook && !tpickTook && !lockedGameplay && !radial_wheel_is_open() && !gpui_aim_body_on && !gpui_aim_gesture) {
+    if (mag > gpui_stick_deadzone && (selfNavCursor || tbCursor || (!inWorld && !gpui_self_nav)) && !ipPickTook && !tpickTook && !lockedGameplay && !radial_wheel_is_open() && !squadHeld && !gpui_aim_body_on && !gpui_aim_gesture) {
         float t = (mag - gpui_stick_deadzone) / (1.0f - gpui_stick_deadzone);
         if (t > 1.0f) {
             t = 1.0f;
@@ -8941,8 +11109,9 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
     // While a radial wheel (skill on L3) OR the on-body aimed-shot picker (LB) is up, the right
     // stick is selecting and the hold button owns the frame: suppress the face-button
     // click/shortcut actions so a stray A/B/X/Y can't fire a world click or open a menu
-    // mid-selection. (Both are driven from gamepad_ui_tick, not here.)
-    if (!radial_wheel_is_open() && !gpui_aim_body_on) {
+    // mid-selection. (Both are driven from gamepad_ui_tick, not here.) The squad command mode the same: its
+    // close bumps the input epoch, so the presses it took are spent when these come back (gpui_squad_close).
+    if (!radial_wheel_is_open() && !squadHeld && !gpui_aim_body_on) {
         // A/Y -> left mouse button (interact/attack arbitration) and left-stick
         // navigation of hold-drag action popups. Called UNCONDITIONALLY: it suppresses
         // itself under self_nav, but only after updating its press edges -- see the note
@@ -9004,28 +11173,11 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
     }
 }
 
-// The 3D editor (Shift+F8) holds the game still and is the mouse's and the keyboard's: while it is
-// on the pad does nothing at all -- no shortcut (a pause menu could load a save under it), no A
-// interaction queued for after it, no stick pointer, no RT click on the editor's picture. The edges
-// resolve on the first frame after through the input epoch, which fp_edit_set bumps as the editor
-// closes (as after a load). What is left: a D-pad hold in progress is forgotten; a spent press whose
-// button is let go inside the editor is not spent any more (its release, which clears it, is never
-// seen here); and a quick slot drawn when it opened goes back (its release would throw it later),
-// its clock held while the world stands.
-static void gpui_editor_hold()
+// A SPENT PRESS WHOSE BUTTON IS UP IS NOT SPENT ANY MORE. The release that clears the flag is the hook's to see, and
+// where the hook does not get that far -- inside the 3D editor, in a Turn-based fight's enemy turns with the bar off --
+// the flag stays on and eats the button's next tap.
+static void gpui_unspend_released(SDL_GameController* pad)
 {
-    gpui_dpad_forget();
-    gpui_a_interacting = false;
-    if (gpui_qs_drawn(GPUI_QS_LB) || gpui_qs_drawn(GPUI_QS_RB)) {
-        gpui_qs_cancel();
-    }
-    if (gpui_qt_state != GPUI_QT_IDLE) {
-        gpui_qt_since = get_time(); // its waits (RESTORE's for the body to be free) start as the editor closes
-    }
-    SDL_GameController* pad = gamepad_ui_get_controller();
-    if (pad == NULL) {
-        return;
-    }
     if (!SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B)) {
         gpui_consumed_b = false;
         gpui_aim_swallow_b = false;
@@ -9041,6 +11193,190 @@ static void gpui_editor_hold()
     }
     if (!SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) {
         gpui_consumed_rb = false;
+    }
+}
+
+// The 3D editor (Shift+F8) holds the game still and is the mouse's and the keyboard's: while it is
+// on the pad does nothing at all -- no shortcut (a pause menu could load a save under it), no A
+// interaction queued for after it, no stick pointer, no RT click on the editor's picture. The edges
+// resolve on the first frame after through the input epoch, which fp_edit_set bumps as the editor
+// closes (as after a load). What is left: a D-pad hold in progress is forgotten; a spent press whose
+// button is let go inside the editor is not spent any more (gpui_unspend_released); and a quick slot
+// drawn when it opened goes back (its release would throw it later), its clock held while the world
+// stands.
+static void gpui_editor_hold()
+{
+    gpui_dpad_forget();
+    gpui_a_interacting = false;
+    if (gpui_qs_drawn(GPUI_QS_LB) || gpui_qs_drawn(GPUI_QS_RB)) {
+        gpui_qs_cancel();
+    }
+    if (gpui_qt_state != GPUI_QT_IDLE) {
+        gpui_qt_since = get_time(); // its waits (RESTORE's for the body to be free) start as the editor closes
+    }
+    SDL_GameController* pad = gamepad_ui_get_controller();
+    if (pad == NULL) {
+        return;
+    }
+    gpui_unspend_released(pad);
+}
+
+// --- CONTROLLER RUMBLE ---------------------------------------------------------------------------
+//
+// His „Ano to je super, výborný nápad, velmi chválím“ (2026-11-08; MODS "Rumble", cfg `rumble`, default ON by his
+// call). The pad gives a short pulse when the dude is HURT -- harder the bigger the share of his maximum hit points
+// the blow took -- and when something BLOWS UP near him, harder the closer it went off. Who calls: the engine's
+// damage path (every blow that lands on him, a blast's and a trap's included), the realtime blast commit
+// (combat_rt) and the explosion action (dynamite, plastic explosives, a script's blast).
+//
+// Never without a pad, never in a menu or a screen (gpui_rumble_pad), never with the game window in the background,
+// and never on the self-played runs' virtual pad: it has no motors, so there the pulse is only written to the trace.
+//
+// ⚠️ PULSES ARE SHORT AND MUST NEVER RUN TOGETHER INTO A BUZZ. SDL_GameControllerRumble cancels the effect before
+// it, so they cannot pile up in time -- but a burst landing five rounds in half a second would restart the motors
+// five times and feel like one long rattle. So every pulse is followed by GPUI_RUMBLE_GAP_MS of quiet, and until
+// that is over only a pulse at least GPUI_RUMBLE_BREAK stronger may cut in (a rocket after a graze, the hit that
+// comes with a blast). Strength tops out at 1, so no more than three pulses can chain that way before the quiet
+// has to come.
+//
+// ⚠️ SDL ENDS A PULSE ONLY WHEN IT PUMPS THE PAD (SDL_JoystickUpdate, which every get_input reaches), and a map
+// load pumps nothing: a pulse begun a moment before an exit grid would hold the motors for the whole load -- on a
+// Steam Deck, seconds. The mouse hook below stops it as the load begins (gpui_rumble_stop).
+#define GPUI_RUMBLE_MIN_MS 100 // the length of the weakest pulse...
+#define GPUI_RUMBLE_MAX_MS 250 // ...and of the strongest
+#define GPUI_RUMBLE_GAP_MS 150 // the quiet after a pulse
+#define GPUI_RUMBLE_BREAK 0.25f // how much stronger than the last pulse a new one must be to cut into that quiet
+// A HIT: this share of his maximum hit points or more is a full-strength pulse; a scratch is felt at the floor.
+#define GPUI_RUMBLE_HIT_FULL 0.4f
+#define GPUI_RUMBLE_HIT_FLOOR 0.3f
+// A BLAST: full strength on his tile or the next one, down to the floor at REACH - 1 tiles, nothing from REACH on.
+#define GPUI_RUMBLE_BLAST_REACH 10
+#define GPUI_RUMBLE_BLAST_FLOOR 0.3f
+
+static bool gpui_rumble_on = true; // the cfg is read at gamepad_ui_init
+static unsigned int gpui_rumble_at = 0; // get_time() the last pulse began
+static int gpui_rumble_ms = 0; // its length; 0 = none yet, or it was stopped
+static float gpui_rumble_level = 0.0f; // its strength, 0..1
+
+// The pad a pulse may go to NOW, or NULL. Stands down in the same states gpui_button_shortcuts does -- the title
+// menu and the death scene (no session), a D-pad screen, any modal window, the inventory, the pause menu, a
+// conversation, an action popup, a radial wheel -- and during a map load (a map script's critter_dmg): in all of
+// them the world is stopped or is not what is on screen. NOT when the dude is down: the blow that kills him is
+// the one that should be felt most.
+static SDL_GameController* gpui_rumble_pad()
+{
+    if (!gpui_rumble_on || !GNW95_isActive || map_is_loading()) {
+        return NULL;
+    }
+    if (in_main_menu || gpui_no_session || gpui_in_dpad_screen || gpui_action_popup_active
+        || gamepad_ui_menu_active() || inven_any_open() || options_is_open() || dialog_active()
+        || radial_wheel_is_open() || gpui_squad_open) {
+        return NULL;
+    }
+    return gamepad_ui_get_controller();
+}
+
+// One pulse of `strength` (0..1), split between the heavy low-frequency motor and the light high-frequency one.
+// `amount` only goes to the trace: the damage, or how many tiles away the blast was.
+static void gpui_rumble_pulse(const char* why, float strength, float lowShare, float highShare, int amount)
+{
+    SDL_GameController* pad = gpui_rumble_pad();
+    if (pad == NULL || strength <= 0.0f) {
+        return;
+    }
+    if (strength > 1.0f) {
+        strength = 1.0f;
+    }
+
+    unsigned int since = elapsed_time(gpui_rumble_at);
+    if (gpui_rumble_ms > 0 && since < (unsigned int)(gpui_rumble_ms + GPUI_RUMBLE_GAP_MS)
+        && strength < gpui_rumble_level + GPUI_RUMBLE_BREAK) {
+        trace_event(TRACE_COMBAT, "rumble-held", "why=%s amount=%d strength=%.2f last=%.2f since=%u",
+            why, amount, strength, gpui_rumble_level, since);
+        return;
+    }
+
+    int ms = GPUI_RUMBLE_MIN_MS + (int)((GPUI_RUMBLE_MAX_MS - GPUI_RUMBLE_MIN_MS) * strength);
+    Uint16 low = (Uint16)(65535.0f * strength * lowShare);
+    Uint16 high = (Uint16)(65535.0f * strength * highShare);
+    int rc = gpui_on_virtual_pad ? 0 : SDL_GameControllerRumble(pad, low, high, (Uint32)ms);
+
+    gpui_rumble_at = get_time();
+    gpui_rumble_ms = ms;
+    gpui_rumble_level = strength;
+
+    trace_event(TRACE_COMBAT, "rumble", "why=%s amount=%d strength=%.2f low=%u high=%u ms=%d pad=%s rc=%d%s%s",
+        why, amount, strength, (unsigned int)low, (unsigned int)high, ms, gpui_on_virtual_pad ? "virtual" : "real",
+        rc, rc != 0 ? " err=" : "", rc != 0 ? SDL_GetError() : "");
+}
+
+// Ends a pulse that is still running: the MODS row switched off, or a map load beginning (see above). Straight on
+// the handle -- the middle of a load is no time to go opening controllers.
+static void gpui_rumble_stop(const char* why)
+{
+    if (gpui_rumble_ms == 0 || elapsed_time(gpui_rumble_at) >= (unsigned int)gpui_rumble_ms) {
+        return;
+    }
+    gpui_rumble_ms = 0;
+    if (gpui_controller != NULL && !gpui_on_virtual_pad) {
+        SDL_GameControllerRumble(gpui_controller, 0, 0, 0);
+    }
+    trace_event(TRACE_COMBAT, "rumble-stop", "why=%s", why);
+}
+
+// ⚠️ THE GAME IS GOING DOWN ON A FAULT (review 2026-11-08; trace_set_crash_hook, game_trace.cc). A crash skips
+// SDL_Quit, so nothing closes the pad, and an XInput pad keeps its motors at the last level set: a pulse begun
+// by the hit right before the crash would buzz on after the window is gone. Only while a pulse is still due to
+// run, and no trace line -- this runs inside the crash handler.
+static void gpui_rumble_crash_stop()
+{
+    if (gpui_rumble_ms == 0 || elapsed_time(gpui_rumble_at) >= (unsigned int)gpui_rumble_ms) {
+        return;
+    }
+    gpui_rumble_ms = 0;
+    if (gpui_controller != NULL && !gpui_on_virtual_pad) {
+        SDL_GameControllerRumble(gpui_controller, 0, 0, 0);
+    }
+}
+
+void gamepad_ui_rumble_hit(int damage)
+{
+    if (!gpui_rumble_on || obj_dude == NULL || damage <= 0) {
+        return;
+    }
+    int maxHp = stat_level(obj_dude, STAT_MAXIMUM_HIT_POINTS);
+    float share = maxHp > 0 ? (float)damage / (float)maxHp : 1.0f;
+    float t = share >= GPUI_RUMBLE_HIT_FULL ? 1.0f : share / GPUI_RUMBLE_HIT_FULL;
+    // A blow is sharp: the light motor leads.
+    gpui_rumble_pulse("hit", GPUI_RUMBLE_HIT_FLOOR + (1.0f - GPUI_RUMBLE_HIT_FLOOR) * t, 0.6f, 1.0f, damage);
+}
+
+void gamepad_ui_rumble_blast(int tile, int elevation)
+{
+    if (!gpui_rumble_on || obj_dude == NULL || tile < 0 || obj_dude->tile < 0 || elevation != obj_dude->elevation) {
+        return;
+    }
+    int dist = tile_dist(obj_dude->tile, tile);
+    if (dist >= GPUI_RUMBLE_BLAST_REACH) {
+        return;
+    }
+    float strength = dist <= 1
+        ? 1.0f
+        : 1.0f - (1.0f - GPUI_RUMBLE_BLAST_FLOOR) * (float)(dist - 1) / (float)(GPUI_RUMBLE_BLAST_REACH - 2);
+    // A blast is a boom: the heavy motor leads.
+    gpui_rumble_pulse("blast", strength, 1.0f, 0.5f, dist);
+}
+
+bool gamepad_ui_get_rumble()
+{
+    return gpui_rumble_on;
+}
+
+void gamepad_ui_set_rumble(bool on)
+{
+    gpui_rumble_on = on;
+    if (!on) {
+        gpui_rumble_stop("off");
     }
 }
 
@@ -9076,6 +11412,9 @@ static void gpui_mouse_hook(int* dx, int* dy, int* buttons)
     // controller being unplugged for a moment -- so no press survives the load to leak a
     // click into the map you just arrived on.
     if (map_is_loading()) {
+        // The one thing done here: a pulse still running would buzz through the whole load (CONTROLLER
+        // RUMBLE). It touches only the pad, never the world.
+        gpui_rumble_stop("map-load");
         return;
     }
 
@@ -9159,8 +11498,14 @@ static void gpui_drain_requests()
     // A lockpick that failed comes back armed on the same lock.
     gpui_lockpick_retry_tick();
 
+    // ⚠️ A DRUG ASKED FOR IN THE MIDDLE OF A DODGE WAITS FOR ITS SLIDE TO END (from Fallout 2 Realtime, 2026-11-30). The
+    // dodge owns the body for its quarter of a second; a jab can not register over it, and the fallback for a jab that
+    // cannot register is the drug at once with no jab at all -- dodge-and-heal would have skipped the jab's
+    // stand-still. Kept pending instead (GPUI_HEAL_STALE_MS still bounds it); the jab starts the frame the slide is over.
+    bool dodging = obj_dude != NULL && combat_rt_dude_dodging(obj_dude);
+
     // A quick slot's drug (RB's stimpak, or whatever is bound), then the throw's state machine.
-    if (gpui_qs_use_pending_slot != -1) {
+    if (gpui_qs_use_pending_slot != -1 && !dodging) {
         int slot = gpui_qs_use_pending_slot;
         gpui_qs_use_pending_slot = -1;
         int count;
@@ -9187,8 +11532,8 @@ static void gpui_drain_requests()
     gpui_qt_tick();
 
     // The heal, drained before the rest: it is a completed gesture, not an overlay, and doing it here
-    // keeps every item use on the same safe tick.
-    if (gpui_heal_pending) {
+    // keeps every item use on the same safe tick. (Not mid-dodge: see `dodging` above.)
+    if (gpui_heal_pending && !dodging) {
         gpui_heal_pending = false;
         if (elapsed_time(gpui_heal_pending_since) <= GPUI_HEAL_STALE_MS) {
             gpui_use_best_heal();
@@ -9231,6 +11576,35 @@ static void gpui_drain_requests()
     if (gpui_exit_nav_pending) {
         gpui_exit_nav_pending = false;
         gpui_run_to_exit();
+    }
+
+    // SQUAD ORDERS (LT + a D-pad press, gpui_button_shortcuts). Not under a script's scene, nor long after the press
+    // (it was read in the hook, which runs in every loop). A refusal buzzes -- no lock to attack, nobody to take the
+    // Distance -- the way the pad's other refusals do; an order taken clicks, and a companion says so.
+    if (gpui_squad_order_pending != -1) {
+        int order = gpui_squad_order_pending;
+        gpui_squad_order_pending = -1;
+        if (combat_rt_script_ui_locked() || elapsed_time(gpui_squad_order_since) > GPUI_HEAL_STALE_MS) {
+            trace_event(TRACE_INPUT, "squad-order-dropped", "order=%d lock=%d age=%u", order,
+                combat_rt_script_ui_locked() ? 1 : 0, elapsed_time(gpui_squad_order_since));
+        } else if (combat_rt_squad_order(order)) {
+            gsound_play_sfx_file("ib1p1xx1");
+        } else {
+            gsound_play_sfx_file("iisxxxx1");
+        }
+    }
+
+    // SQUAD COMMAND: LT + A (gpui_action_buttons) opens the mode here -- before the wheels' A edge is judged, so the
+    // opening press is the mode's (gpui_a_for_wheel) and never the start of a use-on hold. Not under a script's scene,
+    // nor long after the press, like the orders above.
+    if (gpui_squad_open_pending) {
+        gpui_squad_open_pending = false;
+        if (combat_rt_script_ui_locked() || elapsed_time(gpui_squad_open_since) > GPUI_HEAL_STALE_MS) {
+            trace_event(TRACE_INPUT, "squad-mode", "dropped lock=%d age=%u", combat_rt_script_ui_locked() ? 1 : 0,
+                elapsed_time(gpui_squad_open_since));
+        } else {
+            gpui_squad_open_mode();
+        }
     }
 
     // The keyboard's called shot (V, or a right-click on an enemy). The same window and the same
@@ -9282,6 +11656,7 @@ void gamepad_ui_request_called_shot()
 //   Shift (hold)  aim lock (LT)      Q / E         lock target left / right (right stick)
 //   Space   use what is lit up (A)   H  stimpack (RB)   R  reload (LB)   F  firing mode (LT+Y)
 //   V       called shot (R3)         G  run to the nearest exit (BACK held, no wheel to pick from)
+//   D       dodge along the arrows (B + left stick)
 //
 // The held keys (arrows, Ctrl, Alt, Shift) are read live in combat_rt_poll_gamepad; this function
 // takes the presses. Ctrl and Alt are HELD while the others are pressed, so their combined codes
@@ -9293,6 +11668,18 @@ void gamepad_ui_request_called_shot()
 bool gamepad_ui_handle_key(int* keyCode)
 {
     int key = *keyCode;
+
+    // The squad command mode (LT + A) holds the keyboard as it holds the pad: Esc backs out of it like B, and nothing
+    // else reaches the world under it -- no reload, no inventory, no save or load while it slows and holds the world, and
+    // no mouse click (-2) walking the dude off under it either.
+    if (gpui_squad_open && key != -1 && obj_dude != NULL && !gamepad_ui_menu_active()) {
+        if (key == KEY_ESCAPE) {
+            trace_event(TRACE_INPUT, "kbm-key", "key=ESC squad=1");
+            gpui_squad_close("esc");
+        }
+        return true;
+    }
+
     if (key < 0 || obj_dude == NULL || gamepad_ui_menu_active()) {
         return false;
     }
@@ -9378,6 +11765,31 @@ bool gamepad_ui_handle_key(int* keyCode)
         trace_event(TRACE_INPUT, "kbm-key", "key=G");
         gpui_exit_nav_pending = true;
         return true;
+    case KEY_LOWERCASE_D:
+    case KEY_UPPERCASE_D:
+    case KEY_CTRL_D:
+    case KEY_ALT_D:
+        // D = THE DODGE (from Fallout 2 Realtime, 2026-11-30; here 2026-12-02), along the arrows held with it -- the
+        // pad's B + left stick. Free on both layers (vanilla's world keys are A B C I M N O P S Z; this layer's the
+        // arrows, Space, Q E H T R F V G), and in the same place on his Czech QWERTZ keyboard. With the MODS row on, in a
+        // realtime fight or out of any; otherwise D stays vanilla's, which is nothing -- a Turn-based fight reads its own
+        // keys (combat_input) and has no dodge.
+        if (!combat_rt_module_active() || combat_rt_tb_fight() || !combat_rt_get_dodge()) {
+            return false;
+        }
+        // ⚠️ ONE PRESS, ONE DODGE (F2's review 2026-11-30). A held key comes back as the same code over and over -- the
+        // engine's own repeat (input.cc: after 500 ms, then every 80 ms) and the system's -- and each one asked for a
+        // dodge: a buzz a dozen times a second while a slide ran (why=dodging), the next dodge the moment it ended,
+        // until the pool was dry. The pad's B dodges on its press only; so does D. The keyboard layer marks every down
+        // after the first as a repeat (kb.cc, kb_simulate_key): swallowed, silently.
+        if (keys[SDL_SCANCODE_D] == KEY_STATE_REPEAT) {
+            return true;
+        }
+        trace_event(TRACE_INPUT, "kbm-key", "key=D");
+        if (!radial_wheel_is_open() && !inven_any_open()) {
+            combat_rt_request_dodge(0.0f, 0.0f, true);
+        }
+        return true;
     }
 
     return false;
@@ -9431,8 +11843,18 @@ static bool gpui_tb_quiet()
     return combat_rt_tb_fight() && !(gpui_tb_turn_open && intface_is_enabled());
 }
 
+// The right stick is the cursor (combat_rt_tb_cursor_on): his turn, nothing locked or aimed, no wheel, no screen,
+// and no rope or skill armed (those step it between objects, gpui_tpick_stick).
+static bool gpui_tb_cursor_free()
+{
+    return combat_rt_tb_fight() && !gpui_tb_quiet() && !combat_rt_has_lock() && !gamepad_ui_aim_trigger_held()
+        && !radial_wheel_is_open() && !gpui_aim_body_on && !gpui_aim_gesture && !gpui_self_nav
+        && !gamepad_ui_menu_active() && !dialog_active() && !inven_any_open() && !gpui_in_dpad_screen
+        && !gpui_targeting_cursor_armed() && !fp_view_owns_right_stick() && !gpui_squad_open;
+}
+
 // What a quick slot's widget shows: its item -- or, in Turn-based, nothing at all for a throwable, which a slot
-// does not throw there (gpui_qs_press): a mark that would lie hides (count -1 blanks it, intface.cc).
+// does not throw there (gpui_qs_press): a mark that would lie hides (count -1 blanks it, interface.cc).
 static Object* gpui_slot_widget_item(int slot, int* count)
 {
     Object* item = gpui_quick_slot_item(slot, count);
@@ -9454,13 +11876,16 @@ static void gpui_tb_drop_requests(const char* why)
     gpui_ap_wait_slot = -1;
     gpui_heal_chain_end(why);
     gpui_a_interact_deferred = false;
+    // ...and the squad's (realtime's: LT + a D-pad press, LT + A).
+    gpui_squad_order_pending = -1;
+    gpui_squad_open_pending = false;
 }
 
 void gamepad_ui_tb_fight_begin()
 {
     gpui_tb_drop_requests("fight");
     // Begun out of the fight, where nothing is paid: what they took is not handed back into it (it was never
-    // its AP), and what anim_stop cut is simply over. A put-down under way lands at his feet now.
+    // its AP), and what animationStop cut is simply over. A put-down under way lands at his feet now.
     gpui_reload_charged = false;
     if (gpui_inject_pending) {
         gpui_inject_pending = false;
@@ -9472,6 +11897,7 @@ void gamepad_ui_tb_fight_begin()
     if (gpui_qt_state != GPUI_QT_IDLE) {
         gpui_qt_set(GPUI_QT_IDLE);
     }
+    gpui_squad_close("fight"); // the squad command mode is realtime's (it never opens in Turn-based)
     // combat_rt_tb_fight_begin has closed a wheel that was up; it has no owner now.
     gpui_wheel_owner = GPUI_WHEEL_NONE;
     interact_prompt_reset();
@@ -9500,6 +11926,9 @@ void gamepad_ui_tb_turn_begin()
             }
         }
         gpui_tb_prev_a = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
+        // ...and one let go in the enemies' turns is not: the B of the dodge this fight cut short (spent on its press)
+        // would eat the first B of his turn.
+        gpui_unspend_released(pad);
     }
     combat_rt_tb_turn_begin();
     trace_event(TRACE_INPUT, "tb-pad", "turn -> begin held=%#x ap=%d free=%d", gpui_tb_held_mask,
@@ -9591,7 +12020,11 @@ void gamepad_ui_tb_turn_tick()
         gpui_tb_prev_a = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
     }
 
-    interact_prompt_tick();
+    if (combat_rt_tb_cursor_on()) {
+        interact_prompt_reset(); // A is the cursor's: no "A" over something else
+    } else {
+        interact_prompt_tick();
+    }
 
     int count;
     Object* item = gpui_slot_widget_item(GPUI_QS_RB, &count);
@@ -9604,7 +12037,8 @@ void gamepad_ui_tb_turn_tick()
     int cursorMode = gmouse_3d_get_mode();
     bool rightStickRecent = (get_time() - gpui_cursor_show_time) < GPUI_CURSOR_SHOW_MS;
     gmouse_set_move_cursor_hidden(pad != NULL
-        && (cursorMode == GAME_MOUSE_MODE_MOVE || cursorMode == GAME_MOUSE_MODE_ARROW) && !rightStickRecent);
+        && (cursorMode == GAME_MOUSE_MODE_MOVE || cursorMode == GAME_MOUSE_MODE_ARROW) && !rightStickRecent
+        && !combat_rt_tb_cursor_on());
 }
 
 void gamepad_ui_tb_turn_end()
@@ -9635,15 +12069,92 @@ void gamepad_ui_tb_wait_tick()
     combat_rt_tb_cam_tick();
 }
 
+// PAUSE THE WORLD WHILE A WHEEL IS UP -- or the squad command mode (LT + A), once its slowdown has run out. combat_rt
+// freezes its own clock (see combat_rt_update), but critter animations and scripts run off the engine's background
+// processes, so without this the enemies would keep walking and swinging behind the panel while you picked a stimpak.
+//
+// ⚠️ THE SQUAD COMMAND MODE SLOWS FIRST (his pick 2026-11-12: „nejdříve zpomalení a pak zastavení“): for its first
+// 1.5 s the world winds down on combat_rt's rate (combat_rt_world_rate: the animations' own clock, the combat model,
+// the game clock) and is held here only when combat_rt_squad_mode_frozen says the slowdown is over. Its own weapon
+// wheel (WEAPON) is the mode's -- it follows the slowdown too, and no other wheel opens over the mode.
+//
+// Edge-triggered against the previous frame: isoDisable / isoEnable are a switch in Fallout 2 (a counter in Fallout 1),
+// and calling disable every frame the wheel is up would sink a counter arbitrarily deep. Called after the wheel drivers
+// so an open and its pause land in the same frame -- and from the no-pad branch too, where a wheel or the mode closed
+// for the pad going away used to leave the world paused until it came back. The hand-off from the mode to a
+// companion's weapon wheel keeps it held, with no toggle.
+static void gpui_world_hold_sync()
+{
+    static bool held = false;
+    bool want = gpui_squad_open ? combat_rt_squad_mode_frozen() : radial_wheel_is_open();
+    if (want != held) {
+        held = want;
+        if (want) {
+            map_disable_bk_processes();
+        } else {
+            map_enable_bk_processes();
+        }
+        trace_event(TRACE_FLOW, "world-hold", "%s why=%s", want ? "on" : "off",
+            gpui_squad_open ? "squad" : (radial_wheel_is_open() ? "wheel" : "-"));
+    }
+}
+
+// The pause menu for a pad that dropped out, once the map itself is the screen: not over the title menu, a modal screen,
+// a conversation or a dead dude (the world is already still there, or there is nothing to stop).
+static void gpui_pad_lost_tick()
+{
+    if (!gpui_pad_lost_pending) {
+        return;
+    }
+    if (in_main_menu || gpui_no_session || gpui_no_world() || gpui_dude_down() || inven_any_open() || options_is_open()
+        || gamepad_ui_menu_active() || dialog_active() || !intface_is_enabled()) {
+        static unsigned int lastWhy = 0;
+        unsigned int why = (in_main_menu ? 1 : 0) | (gpui_no_session ? 2 : 0) | (gpui_no_world() ? 4 : 0) | (gpui_dude_down() ? 8 : 0)
+            | (inven_any_open() ? 16 : 0) | (options_is_open() ? 32 : 0) | (gamepad_ui_menu_active() ? 64 : 0)
+            | (dialog_active() ? 128 : 0) | (!intface_is_enabled() ? 256 : 0);
+        if (why != lastWhy) {
+            lastWhy = why;
+            trace_event(TRACE_FLOW, "pad-lost", "wait=%u", why);
+        }
+        return;
+    }
+    gpui_pad_lost_pending = false;
+    trace_event(TRACE_FLOW, "pad-lost", "pause=1");
+    do_options();
+}
+
+void gamepad_ui_set_pad_lost_pause(bool on)
+{
+    gpui_pad_lost_pause = on;
+    if (!on) {
+        gpui_pad_lost_pending = false;
+    }
+}
+
+bool gamepad_ui_get_pad_lost_pause()
+{
+    return gpui_pad_lost_pause;
+}
+
+// The autotest's stand-in for a pad that dropped out (its virtual pad never arms the real check).
+void gamepad_ui_test_pad_lost()
+{
+    gpui_pad_lost_pending = gpui_pad_lost_pause;
+    trace_event(TRACE_FLOW, "pad-lost", "armed=1 test=1");
+}
+
 void gamepad_ui_tick()
 {
     SDL_GameController* pad = gamepad_ui_get_controller();
     if (pad == NULL) {
+        gpui_pad_lost_tick();
         // Controller vanished mid-selection: drop the overlay so it can't linger.
+        gpui_squad_close("no-pad"); // ...and the squad command mode with it (its weapon wheel included)
         if (radial_wheel_is_open()) {
             radial_wheel_close();
             gpui_wheel_owner = GPUI_WHEEL_NONE;
         }
+        gpui_world_hold_sync();
         // No controller -> restore the pointer (a mouse/keyboard player needs it).
         gmouse_set_move_cursor_hidden(false);
 
@@ -9665,12 +12176,19 @@ void gamepad_ui_tick()
         return;
     }
 
+    gpui_pad_lost_tick(); // only the autotest's stand-in arms it with a pad present
     SDL_GameControllerUpdate();
     gpui_trace_buttons(pad);
+    gpui_spent_refresh(pad); // a press spent by the bomb's timer window, let go since (gpui_button_down)
 
     // Sample the hostile-in-range answer HERE (safe main-loop context), not in the mouse hook --
     // the query reads protos off disk and the hook can run from inside the engine's file I/O.
     gpui_hostile_in_range_cached = combat_rt_hostile_in_attack_range();
+    // ...and whether LT + A has anyone to order (the squad command mode), for the same reason.
+    {
+        Object* members[GPUI_SQUAD_MAX];
+        gpui_squad_have_companion = combat_rt_squad_members(members, GPUI_SQUAD_MAX) > 0;
+    }
 
     // A = SELECT for every radial wheel, sampled ONCE here so all five wheels share one edge.
     // Sampled every tick whether or not a wheel is open, and that is the point: A doubles as the
@@ -9680,9 +12198,26 @@ void gamepad_ui_tick()
     // it is the one the panel advertises (radial_wheel.cc, wheel_draw_hint).
     {
         static bool prevA = false;
-        bool aNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
+        bool aNow = gpui_button_down(pad, SDL_CONTROLLER_BUTTON_A); // a spent A reads as up (gpui_button_down)
         gpui_wheel_a_edge = aNow && !prevA;
         prevA = aNow;
+    }
+
+    // ⚠️ A B PRESSED UNDER A WHEEL IS NEVER THE DODGE (2026-11-30, the dodge's review). The hook skips its button edges
+    // while a wheel, the squad command mode or the aimed-shot picker is up (gpui_mouse_hook_impl), so a B pressed there
+    // and still held when it went rose in the hook as a fresh press -- in a fight, with the left stick that aims the
+    // wheels pushed, a quickstep nobody asked for. The skill wheel's B close and the squad mode's close spend theirs (the
+    // input epoch); this is for the rest -- a B pressed under the weapon wheel and held on as Y lets go. Sampled here,
+    // ahead of the wheels, while the wheel it was pressed under is still up; gpui_b_dodge_stick reads it.
+    {
+        static bool prevB = false;
+        bool bNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B) != 0;
+        if (bNow && !prevB && (radial_wheel_is_open() || gpui_squad_open || gpui_aim_body_on)) {
+            gpui_b_under_wheel = true;
+        } else if (!bNow) {
+            gpui_b_under_wheel = false;
+        }
+        prevB = bNow;
     }
 
     // Keep the heal slot (the side panel right of the bar, or the bar itself on a 640-wide screen)
@@ -9708,45 +12243,33 @@ void gamepad_ui_tick()
 
     // The dude dead or out: no request, no wheel, and a wheel already up closes (gpui_dude_down).
     bool dudeDown = gpui_dude_down();
+    if (dudeDown) {
+        gpui_squad_close("dude"); // the squad command mode, its weapon wheel included
+    }
     if (dudeDown && radial_wheel_is_open()) {
         radial_wheel_close();
         gpui_wheel_owner = GPUI_WHEEL_NONE;
     }
 
-    // The requests from the hook and the keyboard (heal, reload, exit run, called shot).
+    // The requests from the hook and the keyboard (heal, reload, exit run, called shot, the squad command mode).
     if (!dudeDown) {
         gpui_drain_requests();
 
         // An A pressed while a wheel is up belongs to that wheel: it picks and closes it below, and the
-        // A-hold tracker after them must not take the same press as a use-on hold (gpui_useon_arm).
-        gpui_a_for_wheel = radial_wheel_is_open() && gpui_wheel_a_edge;
+        // A-hold tracker after them must not take the same press as a use-on hold (gpui_useon_arm). The squad
+        // command mode's the same -- the LT + A that opened it this tick included.
+        gpui_a_for_wheel = (radial_wheel_is_open() || gpui_squad_open) && gpui_wheel_a_edge;
         gpui_skill_wheel(pad);
         gpui_quick_wheel(pad);
         gpui_weapon_wheel(pad);
         gpui_exit_wheel(pad); // opened by the BACK hold's request, drained just above
+        gpui_squad_mode(pad); // after the wheels: their guards see this tick's B and Y with the mode still up
         gpui_aim_wheel(pad);
         gpui_useon_arm(pad);
     }
     gpui_wheel_a_edge = false; // consumed by whichever wheel was open
 
-    // PAUSE THE WORLD WHILE A WHEEL IS UP. combat_rt freezes its own clock (see combat_rt_update),
-    // but critter animations and scripts run off the engine's background processes, so without this
-    // the enemies would keep walking and swinging behind the panel while you picked a stimpak.
-    //
-    // Edge-triggered against the previous frame, and it must be, because these calls are a COUNTER
-    // inside the engine, not a flag: calling disable every frame the wheel is up would sink it
-    // arbitrarily deep and one enable would never bring it back. Toggled after the wheel drivers
-    // above so an open and its pause land in the same frame.
-    static bool gpui_wheel_paused = false;
-    bool wheelUp = radial_wheel_is_open();
-    if (wheelUp != gpui_wheel_paused) {
-        gpui_wheel_paused = wheelUp;
-        if (wheelUp) {
-            map_disable_bk_processes();
-        } else {
-            map_enable_bk_processes();
-        }
-    }
+    gpui_world_hold_sync();
 
     // Contextual world "use" prompt (nearest interactable + floating hand + A to use). Safe main-
     // loop context, so it also performs any interaction the A hook queued this frame.
@@ -9792,6 +12315,13 @@ static bool gpui_hide_cursor_predicate()
 
 void gamepad_ui_init()
 {
+    trace_set_crash_hook(gpui_rumble_crash_stop); // a crash must not leave the pad rumbling
+    int rumble = 1; // MODS "Rumble", default ON: his call
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_RUMBLE_KEY, &rumble);
+    gpui_rumble_on = rumble != 0;
+    int padLost = 1; // MODS "Pad lost: pause", default ON (his Build 7, 8 and 9)
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "pad_lost_pause", &padLost);
+    gpui_pad_lost_pause = padLost != 0;
     gpui_aim_part_load(); // the remembered aimed part (gpui_aim_part_store)
     // Cursor feel. Clamped so a bad cfg can't make the cursor immovable or uncontrollable, and the
     // deadzone is capped well below 1 so there is always a usable band left above it.
@@ -9824,6 +12354,8 @@ void gamepad_ui_init()
         gpui_acquire();
     }
     mouse_set_input_hook(gpui_mouse_hook);
+    // The squad command mode's marks ride on combat_rt's world overlay, and combat_rt tells it what is being freed.
+    combat_rt_set_squad_mode_hooks(gpui_squad_overlay, gpui_squad_forget);
     // Cursor-hiding TEMPORARILY DISABLED: it kept stranding controller input. With the
     // hook not installed the mouse is 100% vanilla (cursor always drawn, input tracked
     // everywhere). Re-enable by restoring this call once hiding is proven safe.
@@ -9832,6 +12364,8 @@ void gamepad_ui_init()
 
 void gamepad_ui_exit()
 {
+    gpui_squad_forget(NULL); // its windows, and the world held for it
+    combat_rt_set_squad_mode_hooks(NULL, NULL);
     gpui_free_skill_art();
     gpui_icons_release();
 

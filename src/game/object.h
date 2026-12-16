@@ -93,6 +93,8 @@ char* object_description(Object* obj);
 void obj_preload_art_cache(int flags);
 int obj_save_obj(DB_FILE* stream, Object* object);
 int obj_load_obj(DB_FILE* stream, Object** objectPtr, int elevation, Object* owner);
+int obj_write_detached(DB_FILE* stream, Object* obj);
+int obj_read_detached(DB_FILE* stream, Object** objectPtr, int elevation);
 int obj_save_dude(DB_FILE* stream);
 int obj_load_dude(DB_FILE* stream);
 void obj_fix_violence_settings(int* fid);

@@ -4358,18 +4358,24 @@ static int loot_body_index = 0;
 static int loot_body_count = 0; // under 2: no counter
 
 // The body opened first, then vanilla's same-tile ones and the nearby ones, nearest first.
+// ⚠️ NOT THE NEARBY ONES IN THE ORIGINAL'S FIGHT (MODS "Combat" Turn-based, Fallout 2's review 2026-11-30): there
+// every body is its own walk and its own 3 AP (action_loot_container: the walk with his AP as its cap, then the
+// scenery AP check), and the pile's reach let one paid loot empty every body within 3 tiles for nothing.
+// Vanilla's own arrows -- the bodies on the opened one's tile -- stay; out of a fight the pile reaches as ever.
 static int loot_collect_bodies(Object* first, Object** out, int max)
 {
     int count = 0;
     out[count++] = first;
 
+    bool pile = !combat_rt_tb_fight();
     for (Object* obj = obj_find_first_at(first->elevation); obj != NULL && count < max; obj = obj_find_next_at()) {
         if (obj == first || PID_TYPE(obj->pid) != OBJ_TYPE_CRITTER || (obj->flags & OBJECT_HIDDEN) != 0) {
             continue;
         }
         int results = obj->data.critter.combat.results;
         bool sameTile = obj->tile == first->tile && (results & (DAM_DEAD | DAM_KNOCKED_OUT)) != 0;
-        bool nearby = (results & DAM_DEAD) != 0
+        bool nearby = pile
+            && (results & DAM_DEAD) != 0
             && obj->data.inventory.length > 0
             && obj_dist(inven_dude, obj) <= INVENTORY_LOOT_NEARBY_TILES
             && interact_prompt_sees(obj);

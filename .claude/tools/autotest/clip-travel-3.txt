@@ -1,0 +1,19 @@
+# MODS film (2026-12-15, his „udělej filmy i pro ostatní řádky“): Travel speed Very fast -- the same walk.
+name clip-travel-3
+map DESERT1.MAP
+seed 1
+duration 9
+cfg travel_speed 0.5
+cfg smooth_motion 1
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+spawn 16777291 20094 rot 5 dead
+at 0 goto 20095
+at 1.8 goto 20100
+at 3.6 goto 20095
+at 5.4 goto 20100
+at 7.2 goto 20095
+clip 0 travel-3 100 60 16777291
+
+expect clip-done name=travel-3 pictures=100 written=1

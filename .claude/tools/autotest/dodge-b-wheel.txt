@@ -1,0 +1,47 @@
+# B KEEPS ITS OLD MEANINGS (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02). Out of a fight B with the stick
+# pushed IS a dodge (his „nech mě dodgovat i mimo fight“), and free there (cost=0). In a fight, with the stick AT REST: a
+# B HOLD opens the drug wheel (the world holds) and a B TAP cancels a walk the dude set off on. B with the stick pushed
+# in the fight is the dodge for 2 AP -- and its hold opens no wheel, its release cancels nothing.
+# `screen` = the presented frame:   1 the dodge out of the fight   2 the drug wheel up   3 the dodge in the fight
+name dodge-b-wheel
+map DESERT1.MAP
+seed 1
+duration 12
+dude tile 20100 rot 2
+dude hp 300
+dude item 40 2
+
+# a knife raider far off, not yet hostile
+spawn 16777291 23700 rot 5 wield 4
+
+# out of a fight: B with the stick pushed -- the dodge, free
+axis 1500 LX 32767
+tap +60 B
+axis +100 LX 0
+screen +20
+# the fight starts
+hostile 2500 16777291
+# B held with the stick at rest: the drug wheel; let go over nothing
+pad 4200 B 1
+screen +700
+pad +200 B 0
+# a walk set off on (a click's walk), and a B tap with the stick at rest stops it
+walkto 5800 20112
+tap +350 B
+# the dodge: B with the stick pushed, HELD past the wheel's 220 ms -- no wheel, and nothing on its release
+axis 7500 LX -32767
+pad +40 B 1
+axis +60 LX 0
+screen +40
+pad +400 B 0
+note +1500 end
+
+# the checks (run.js)
+expect-count 2 \[INPUT/dodge-press\]
+expect \[ACTION/dodge\] n=1 .*cost=0
+expect-count 1 \[ACTION/dodge-end\] n=1 why=done moved=2\.00
+expect \[ACTION/dodge\] n=2 .*cost=2
+expect-count 1 \[FLOW/world-hold\] on why=wheel
+expect \[ACTION/cancel\] anim=(1|19)
+expect-count 1 \[ACTION/cancel\]
+expect-not \[ACTION/dodge-refused\]

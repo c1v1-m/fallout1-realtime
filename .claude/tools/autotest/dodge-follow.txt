@@ -1,0 +1,44 @@
+# THE DODGE CUTS HIS OWN MELEE FOLLOW-THROUGH (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): a knife thrust
+# at a raider right beside him (RT, the nearest hostile in reach). Before its action frame the swing commits him: B +
+# stick there is refused (why=windup). After it only the follow-through is left, and the dodge cuts it (cut=follow) --
+# the blow itself still commits ([COMBAT/hit] from the dude), a cut swing is not a lost one. B + stick is tried every
+# 0.2 s from 0.3 s after RT, so one press falls inside the thrust's back half.
+# `screen` = the presented frame:   1 the try 0.5 s in (the thrust or the dodge)   2 after
+name dodge-follow
+map DESERT1.MAP
+seed 1
+duration 7
+dude tile 20100 rot 2
+dude stat AG 10
+dude stat ST 8
+dude hp 300
+dude skill melee 150
+dude wield 4
+
+spawn 16777291 20300 rot 5 hostile hp 400
+
+# RT: the thrust at the raider beside him
+axis 2000 RT 32767
+axis +80 RT -32768
+# B + stick right, every 0.2 s from 0.3 s after RT
+axis 2300 LX 32767
+tap +0 B 40
+axis +60 LX 0
+axis 2500 LX 32767
+tap +0 B 40
+axis +60 LX 0
+screen +20
+axis 2700 LX 32767
+tap +0 B 40
+axis +60 LX 0
+axis 2900 LX 32767
+tap +0 B 40
+axis +60 LX 0
+screen 3600
+note +600 end
+
+# the checks (run.js)
+expect \[COMBAT/attack\] DUDE
+expect \[ACTION/dodge\] n=1 .*cut=follow
+expect \[COMBAT/hit\] att=18000 attPid=16777216
+expect-not \[WARN/(react-stuck|attack-fail|reg-clear-refused|resolve-capped)

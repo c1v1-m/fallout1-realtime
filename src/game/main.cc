@@ -21,6 +21,7 @@
 #include "game/combat_rt.h"
 #include "game/credits.h"
 #include "game/cycle.h"
+#include "game/death_rewind.h"
 #include "game/endgame.h"
 #include "game/cache.h"
 #include "game/combat.h"
@@ -736,9 +737,11 @@ static void main_game_loop()
                 if (!autosave_quest_seeded || justLoaded) {
                     autosave_last_quest = curQuest;
                     autosave_quest_seeded = true;
+                    pipboy_quest_announce(true);
                 } else if (curQuest != autosave_last_quest) {
                     autosave_last_quest = curQuest;
                     autosave_pending_quest = true;
+                    pipboy_quest_announce(false);
                 }
             }
 
@@ -771,8 +774,13 @@ static void main_game_loop()
         // sequence-end, where the dude is already idle.
         if ((obj_dude->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT)) != 0
             && anim_busy(obj_dude) == 0) {
-            main_show_death_scene = 1;
-            game_user_wants_to_quit = 2;
+            // MODS "Wild Wasteland": a tenth death is a tape rewound to the save, and the game goes on from there.
+            if (death_rewind_play()) {
+                game_user_wants_to_quit = 0;
+            } else {
+                main_show_death_scene = 1;
+                game_user_wants_to_quit = 2;
+            }
         }
 
         sectionStart = SDL_GetPerformanceCounter();
@@ -784,6 +792,8 @@ static void main_game_loop()
 
         main_frame_meter();
     }
+
+    death_rewind_end_run();
 
     scr_disable();
 

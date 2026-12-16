@@ -1,0 +1,28 @@
+# SQUAD ORDERS (F2 port 2026-12-16): LT + Up sends Ian at the LT-locked raider (the squad's focus, a red chevron), LT + Down
+# calls him back (FOLLOW = Stay close, focus off).
+name squad-attack
+map DESERT1.MAP
+seed 1
+duration 16
+dude tile 20100 rot 2
+dude stat PE 10
+dude hp 400
+
+spawn 16777292 19904 rot 5 wield 8 item 29 3 party
+spawn 16777291 22500 rot 5 wield 4 hostile hp 30
+
+axis 600 LT 32767
+tap 800 UP
+axis 1200 LT -32768
+axis 9000 LT 32767
+tap 9200 DOWN
+axis 9600 LT -32768
+note 14000 end
+
+expect \[ACTION/lock-on\] target=\d+ src=LT
+expect \[ACTION/squad-order\] order=attack target=16777291 companions=1 skipped=0 why=ok speaker=\d+
+expect \[FLOW/squad-focus\] on id=\d+ pid=16777291
+expect \[FLOW/squad-mark\] on id=\d+ pid=16777291
+expect \[ACTION/squad-order\] order=follow target=- companions=1 skipped=0 why=ok
+expect \[FLOW/party-distance\] id=\d+ pid=16777292 dist=stay-close
+expect-not load-handler-failed

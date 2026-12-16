@@ -15,8 +15,11 @@ dude tile 23509 rot 0
 dude hp 400
 
 talk 2500 16777336
-note 7000 second time
-talk 8000 16777336
+# the second talk right after the first: given a few seconds, Lorenzo walks back to his post six hexes off (his script,
+# timing-dependent -- 2026-11-30 it did so in 2 runs of 3 at 8 s), and the fight then opens with him spending 6 of his
+# 8 AP on the walk, too few for a stab
+note 4900 second time
+talk 5000 16777336
 screen 15000
 note 17000 end
 

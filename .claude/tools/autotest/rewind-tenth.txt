@@ -1,0 +1,27 @@
+# MODS "Wild Wasteland" (2026-12-14): the 10th death is a tape of the run, rewound to the save, which loads.
+name rewind-tenth
+map DESERT1.MAP
+loadslot 1
+seed 1
+duration 30
+cfg wild_wasteland 1
+cfg wild_wasteland_deaths 9
+dude curhp 2
+spawn 16777291 26275 rot 1 wield 8 item 29 4
+spawn 16777291 25275 rot 2 wield 8 item 29 4
+axis 600 LX -20000
+axis 1900 LX 0
+axis 2100 LX 20000
+axis 3000 LX 0
+hostile 4000 16777291
+screen 11500
+screen 14500
+shot 24000
+note 26000 end
+
+expect rewind-death\] slot=1 deaths=10 frames=\d\d+ play=1
+expect rewind-done\] .*skipped=0
+expect rewind-back\] slot=1 rc=0
+expect rewind-checkpoint\] slot=1 why=load deaths=10 on=1
+expect-not end why=dude-dead
+expect-not load-handler-failed

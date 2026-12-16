@@ -1,0 +1,71 @@
+# A TURN-BASED FIGHT HAS NO DODGE (MODS "Combat" Turn-based with MODS "Dodge" on, one build since 2026-12-14): the
+# original has none, so on his turn B keeps its own job, the left stick pushed or not. A knife raider spawned hostile two
+# rows south opens an original fight; PE 1 keeps him first. The stick is pushed right in the raider's turn: held over
+# into the dude's it walks nobody (a push has to start inside the turn it acts in), so whatever moved him or took AP
+# there would be the dodge.
+#   turn 1: B tapped with the stick pushed -- nothing: his hex, his 8 AP. B held with it still pushed -- B's own job, the
+#           DRUG WHEEL; the stick through the middle and up onto the stimpak, B let go: taken at the pack's price (4 AP)
+#   turn 2: the keyboard's D -- nothing either, and the turn ends with all 8 AP
+# `screen` = the presented frame:   1 after the tap: he stands, 8 green bulbs   2 the drug wheel, the stimpak lit
+name tb-dodge-fight
+map DESERT1.MAP
+seed 1
+duration 60
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude curhp 100
+dude item 40 2
+
+spawn 16777291 20500 rot 5 wield 4 hostile
+
+wait 0 enemy 20000
+axis +100 LX 32000
+
+wait +0 turn 30000
+note +100 turn-1-tap-b
+tap +300 B
+wait +500 ready 5000
+screen +100
+note +100 turn-1-hold-b
+pad +200 B 1
+axis +600 LX 0
+axis +200 LY -32000
+screen +300
+pad +200 B 0
+axis +200 LY 0
+wait +300 ready 8000
+note +200 turn-1-end
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+
+wait +0 turn 40000
+note +100 turn-2-key-d
+sdlkey +300 D 1
+sdlkey +150 D 0
+wait +500 ready 5000
+note +100 turn-2-end
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+note +1000 end
+
+expect autotest\] start .*combat=tb
+expect \[COMBAT/tb-turn\] round=1 who=DUDE .*ap=8 free=0
+# no dodge, not even a refused one
+expect-not \[INPUT/dodge-press\]
+expect-not \[ACTION/dodge
+expect-not \[INPUT/kbm-key\] key=D
+# after the tap: the hex he started on, its centre, all his AP
+expect autotest\] waited for=ready .*ap=8 free=0 .*tile=20100 at=0,0
+expect-not autotest\] waited for=(turn|ready) .*at=(?!0,0)
+expect-not \[INPUT/tb-pad\] stick -> walk
+expect-not \[ACTION/tb-step\]
+# the hold is B's own: the wheel, and the stimpak out of it
+expect \[ACTION/quick-use\] pid=40 hp=\d+->\d+ pool=0 ap=4 cost=4
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=4
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=8
+expect-count 2 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout

@@ -645,7 +645,10 @@ static void script_chk_critters()
                 Script* script = &(scriptListExtent->scripts[scriptIndex]);
                 // ...and not for a critter that is itself in the fight (combat_rt_critter_fighting):
                 // vanilla gave no fighter a heartbeat, and its errands would pull it out of the fight.
-                if (!combat_rt_critter_fighting(script->owner)) {
+                // ...nor for a companion on a squad order that sends it somewhere (GO's post, HEAL ME on its way:
+                // combat_rt_party_follow_held). Fallout 2 sets GVAR_PARTY_NO_FOLLOW round the heartbeat; Fallout 1
+                // has no such switch -- each companion's script follows the dude its own way -- so the heartbeat waits.
+                if (!combat_rt_critter_fighting(script->owner) && !combat_rt_party_follow_held(script->owner)) {
                     exec_script_proc(script->scr_id, proc);
                 }
             }
@@ -738,7 +741,7 @@ static void script_chk_timed_events()
                 }
             }
 
-            clock_carry += rate;
+            clock_carry += rate * combat_rt_world_rate(); // slowed with the world by a perfect dodge
             int whole = (int)clock_carry;
             clock_carry -= (float)whole;
             fallout_game_time += whole;
@@ -923,6 +926,8 @@ int scripts_check_state()
                     register_clear(obj_dude);
                     obj_set_rotation(obj_dude, ROTATION_SE, 0);
                     obj_attempt_placement(obj_dude, tile, elevation, 0);
+                    // Realtime: a ride on the same map loads nothing, so a dodge he rode in on ends here.
+                    combat_rt_dude_teleported();
                 } else {
                     Object* elevatorDoors = obj_find_first_at(obj_dude->elevation);
                     while (elevatorDoors != NULL) {
@@ -938,6 +943,8 @@ int scripts_check_state()
                     register_clear(obj_dude);
                     obj_set_rotation(obj_dude, ROTATION_SE, 0);
                     obj_attempt_placement(obj_dude, tile, elevation, 0);
+                    // Realtime: a ride on the same map loads nothing, so a dodge he rode in on ends here.
+                    combat_rt_dude_teleported();
 
                     if (elevatorDoors != NULL) {
                         obj_set_frame(elevatorDoors, 0, NULL);
@@ -1030,6 +1037,8 @@ int scripts_check_state_in_combat()
                     register_clear(obj_dude);
                     obj_set_rotation(obj_dude, ROTATION_SE, 0);
                     obj_attempt_placement(obj_dude, tile, elevation, 0);
+                    // Realtime: a ride on the same map loads nothing, so a dodge he rode in on ends here.
+                    combat_rt_dude_teleported();
                 } else {
                     Object* elevatorDoors = obj_find_first_at(obj_dude->elevation);
                     while (elevatorDoors != NULL) {
@@ -1045,6 +1054,8 @@ int scripts_check_state_in_combat()
                     register_clear(obj_dude);
                     obj_set_rotation(obj_dude, ROTATION_SE, 0);
                     obj_attempt_placement(obj_dude, tile, elevation, 0);
+                    // Realtime: a ride on the same map loads nothing, so a dodge he rode in on ends here.
+                    combat_rt_dude_teleported();
 
                     if (elevatorDoors != NULL) {
                         obj_set_frame(elevatorDoors, 0, NULL);

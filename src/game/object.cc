@@ -3,6 +3,8 @@
 #include <assert.h>
 #include <string.h>
 
+#include <vector>
+
 #include <algorithm>
 
 #include "game/actions.h"
@@ -2194,6 +2196,7 @@ void obj_remove_all()
 
     // Drop the contextual interaction prompt's cached target/overlay before the objects it points
     // at are freed (its per-frame rescan would otherwise dereference a freed object).
+    interact_prompt_forget_map();
     interact_prompt_reset();
 
     scr_remove_all();
@@ -3546,6 +3549,89 @@ int obj_load_obj(DB_FILE* stream, Object** objectPtr, int elevation, Object* own
 
     *objectPtr = obj;
 
+    return 0;
+}
+
+// The items a critter carries may have scripts of their own, and a script id means something only on the map it was
+// made on: taken to another one it names nothing, or somebody else's script. So the party copy is written without
+// them, and each item gets a new script of its proto's when the critter is put back (2026-12-14).
+static void obj_detached_item_sids(Object* obj, std::vector<int>* saved, size_t* restoreAt)
+{
+    Inventory* inventory = &(obj->data.inventory);
+    for (int index = 0; index < inventory->length; index++) {
+        Object* item = inventory->items[index].item;
+        if (saved == NULL) {
+            int sid = -1;
+            item->sid = -1;
+            if (obj_new_sid(item, &sid) != -1) {
+                item->sid = sid;
+            }
+        } else if (restoreAt == NULL) {
+            saved->push_back(item->sid);
+            item->sid = -1;
+        } else {
+            item->sid = (*saved)[(*restoreAt)++];
+        }
+        obj_detached_item_sids(item, saved, restoreAt);
+    }
+}
+
+// One critter with its inventory out to a stream that is not a map file -- the party copy in SAVE.DAT (party.cc,
+// partyMemberBackupWrite; from Fallout 2 Realtime). A companion carries OBJECT_NO_SAVE (it travels with the dude),
+// which obj_save_obj would skip, so the flag is lifted for the call; the script id is written as -1, since a
+// restore makes the companion a script of its own.
+int obj_write_detached(DB_FILE* stream, Object* obj)
+{
+    int savedFlags = obj->flags;
+    int savedSid = obj->sid;
+
+    obj->flags &= ~OBJECT_NO_SAVE;
+    obj->sid = -1;
+
+    std::vector<int> itemSids;
+    size_t itemAt = 0;
+    obj_detached_item_sids(obj, &itemSids, NULL);
+
+    int rc = obj_save_obj(stream, obj);
+
+    obj_detached_item_sids(obj, &itemSids, &itemAt);
+    obj->sid = savedSid;
+    obj->flags = savedFlags;
+
+    return rc;
+}
+
+// ...and back: a new object with its inventory, linked into the object list at no tile on `elevation`. The
+// caller places it (obj_move_to_tile). 0 on success.
+int obj_read_detached(DB_FILE* stream, Object** objectPtr, int elevation)
+{
+    *objectPtr = NULL;
+
+    Object* obj;
+    if (obj_load_obj(stream, &obj, elevation, NULL) != 0 || obj == NULL) {
+        return -1;
+    }
+
+    ObjectListNode* node;
+    if (obj_create_object_node(&node) == -1) {
+        return -1;
+    }
+
+    obj->tile = -1;
+    obj->sid = -1;
+    obj->outline = 0;
+    // Left on, a copy the caller has to throw away could never be destroyed. partyMemberAdd sets it again.
+    obj->flags &= ~OBJECT_NO_REMOVE;
+    if (PID_TYPE(obj->pid) == OBJ_TYPE_CRITTER) {
+        obj->data.critter.combat.whoHitMe = NULL;
+        obj->data.critter.combat.whoHitMeCid = -1;
+    }
+
+    node->obj = obj;
+    obj_insert(node);
+    obj_detached_item_sids(obj, NULL, NULL);
+
+    *objectPtr = obj;
     return 0;
 }
 

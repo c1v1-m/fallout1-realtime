@@ -9,6 +9,7 @@
 #include "game/critter.h"
 #include "game/display.h"
 #include "game/game.h"
+#include "game/game_trace.h"
 #include "game/gdialog.h"
 #include "game/item.h"
 #include "game/loadsave.h"
@@ -67,6 +68,13 @@ static int partyMemberItemCount = 20000;
 
 // 0x506318
 static int partyStatePrepped = 0;
+
+// The companions partyMemberLoad could not find on the loaded map, by object id -- what the party copy further on
+// in SAVE.DAT puts back (partyMemberBackupRead) -- and how many of them nobody has put back.
+#define PARTY_BACKUP_MAX 20
+static int partyLoadMissingIds[PARTY_BACKUP_MAX];
+static int partyLoadMissingCount = 0;
+static int partyLoadUnresolved = 0;
 
 // 0x485250
 int partyMemberAdd(Object* object)
@@ -364,7 +372,14 @@ int partyMemberLoad(DB_FILE* stream)
     int index;
     Object* object;
 
+    partyLoadMissingCount = 0;
+    partyLoadUnresolved = 0;
+
     if (db_freadInt(stream, &partyMemberCount) == -1) return -1;
+    if (partyMemberCount < 0 || partyMemberCount > 20) {
+        partyMemberCount = 1;
+        return -1;
+    }
     if (db_freadInt(stream, &partyMemberItemCount) == -1) return -1;
 
     partyMemberList[0].object = obj_dude;
@@ -374,16 +389,26 @@ int partyMemberLoad(DB_FILE* stream)
             if (db_freadInt(stream, &(objectIds[index])) == -1) return -1;
         }
 
+        // One the map does not have no longer fails the load here: the party copy further on in SAVE.DAT can put
+        // him back (partyMemberBackupRead). One nobody puts back fails it at the end (EndLoad).
+        int found = 1;
         for (index = 1; index < partyMemberCount; index++) {
             object = partyMemberFindID(objectIds[index]);
 
             if (object == NULL) {
                 debug_printf("\n  Error: partyMemberLoad: Can't match ID!");
-                return -1;
+                trace_event(TRACE_WARN, "party-load-missing", "index=%d id=%d of=%d", index, objectIds[index], partyMemberCount);
+                partyLoadMissingIds[partyLoadMissingCount++] = objectIds[index];
+                continue;
             }
 
-            partyMemberList[index].object = object;
+            trace_event(TRACE_STATE, "party-load", "index=%d id=%d pid=%d tile=%d elev=%d sid=%08x",
+                index, objectIds[index], object->pid, object->tile, object->elevation, object->sid);
+            partyMemberList[found].object = object;
+            found++;
         }
+        partyMemberCount = found;
+        partyLoadUnresolved = partyLoadMissingCount;
 
         if (partyMemberUnPrepSave() == -1) {
             return -1;
@@ -477,6 +502,18 @@ Object* partyMemberFindObjFromPid(int pid)
 // Returns `true` if specified object is a party member.
 //
 // 0x485AAC
+int partyMemberObjects(Object** out, int max)
+{
+    int n = 0;
+    for (int index = 0; index < partyMemberCount && n < max; index++) {
+        Object* object = partyMemberList[index].object;
+        if (object != NULL && object != obj_dude) {
+            out[n++] = object;
+        }
+    }
+    return n;
+}
+
 bool isPartyMember(Object* object)
 {
     int index;
@@ -497,6 +534,18 @@ bool isPartyMember(Object* object)
 // Returns number of active critters in the party.
 //
 // 0x485AE8
+int partyMemberCompanions(Object** out, int max)
+{
+    int n = 0;
+    for (int index = 0; index < partyMemberCount && n < max; index++) {
+        Object* object = partyMemberList[index].object;
+        if (object != NULL && object != obj_dude) {
+            out[n++] = object;
+        }
+    }
+    return n;
+}
+
 int getPartyMemberCount()
 {
     int index;
@@ -860,6 +909,238 @@ static int partyFixMultipleMembers()
     debug_printf("\nTotal Critter Count: %d\n\n", critterCount);
 
     return 0;
+}
+
+// --- THE PARTY COPY IN SAVE.DAT (from Fallout 2 Realtime 53b6c61, 2026-12-14) -----------------------------------
+//
+// A companion's object lives only in the map file of the map he stood on; SAVE.DAT names him by id. With that map
+// file older than SAVE.DAT (a slot Steam Cloud delivered in part, see loadsave.cc) he is not there, and the load
+// failed. So SAVE.DAT carries its own copy of every companion -- the object with his inventory, his script's index and local
+// variables -- and one the map does not have is put back from it, next to the dude. One the map does have is left
+// exactly as vanilla loads him; the copy is then only skipped over.
+//
+// Layout, big-endian ints: count, then per companion: recordLength (the bytes after this int), valid, id, pid,
+// tile, elevation, rotation, scriptIndex, varCount, vars[varCount], object (obj_write_detached).
+// A record whose object could not be written stays with valid = 0, so a reader always skips it whole.
+#define PARTY_BACKUP_MAX_VARS 512
+
+int partyMemberBackupWrite(DB_FILE* stream)
+{
+    int count = partyMemberCount > 1 ? partyMemberCount - 1 : 0;
+    if (count > PARTY_BACKUP_MAX) {
+        count = PARTY_BACKUP_MAX;
+    }
+    if (db_fwriteInt(stream, count) == -1) {
+        return -1;
+    }
+
+    for (int index = 1; index <= count; index++) {
+        Object* obj = partyMemberList[index].object;
+
+        long lengthAt = db_ftell(stream);
+        if (db_fwriteInt(stream, 0) == -1 || db_fwriteInt(stream, 0) == -1) {
+            return -1;
+        }
+        long validAt = lengthAt + 4;
+
+        bool valid = false;
+        if (obj != NULL) {
+            Script* script = NULL;
+            const int* vars = NULL;
+            int scriptIndex = -1;
+            int varCount = 0;
+            if (obj->sid != -1 && scr_ptr(obj->sid, &script) != -1) {
+                scriptIndex = script->scr_script_idx;
+                if (script->scr_num_local_vars > 0 && script->scr_local_var_offset >= 0 && map_local_vars != NULL
+                    && script->scr_local_var_offset + script->scr_num_local_vars <= num_map_local_vars) {
+                    varCount = script->scr_num_local_vars;
+                    vars = map_local_vars + script->scr_local_var_offset;
+                }
+            } else if (partyMemberList[index].script != NULL) {
+                // On the world map his script waits here for the next map (partyMemberPrepLoad).
+                scriptIndex = partyMemberList[index].script->scr_script_idx;
+                if (partyMemberList[index].vars != NULL) {
+                    varCount = partyMemberList[index].script->scr_num_local_vars;
+                    vars = partyMemberList[index].vars;
+                }
+            }
+            if (varCount > PARTY_BACKUP_MAX_VARS) {
+                varCount = PARTY_BACKUP_MAX_VARS;
+            }
+
+            if (db_fwriteInt(stream, obj->id) == -1
+                || db_fwriteInt(stream, obj->pid) == -1
+                || db_fwriteInt(stream, obj->tile) == -1
+                || db_fwriteInt(stream, obj->elevation) == -1
+                || db_fwriteInt(stream, obj->rotation) == -1
+                || db_fwriteInt(stream, scriptIndex) == -1
+                || db_fwriteInt(stream, varCount) == -1) {
+                return -1;
+            }
+            for (int v = 0; v < varCount; v++) {
+                if (db_fwriteInt(stream, vars[v]) == -1) {
+                    return -1;
+                }
+            }
+            valid = obj_write_detached(stream, obj) == 0;
+        }
+
+        long endAt = db_ftell(stream);
+        if (lengthAt < 0 || endAt < 0
+            || db_fseek(stream, lengthAt, SEEK_SET) != 0
+            || db_fwriteInt(stream, (int)(endAt - validAt)) == -1
+            || db_fwriteInt(stream, valid ? 1 : 0) == -1
+            || db_fseek(stream, endAt, SEEK_SET) != 0) {
+            return -1;
+        }
+
+        trace_event(valid ? TRACE_STATE : TRACE_WARN, "party-backup-save", "id=%d pid=%d valid=%d bytes=%ld",
+            obj != NULL ? obj->id : -1, obj != NULL ? obj->pid : -1, valid ? 1 : 0, endAt - validAt);
+    }
+
+    return 0;
+}
+
+// Where a companion put back stands: where he stood when the game was saved, when that is free and on the dude's
+// elevation, else the nearest free tile around the dude.
+static int partyBackupPlaceTile(Object* obj, int savedTile, int savedElevation)
+{
+    int elevation = obj_dude->elevation;
+    if (savedElevation == elevation && savedTile >= 0 && savedTile < HEX_GRID_SIZE
+        && obj_blocking_at(obj, savedTile, elevation) == NULL) {
+        return savedTile;
+    }
+
+    for (int distance = 1; distance <= 6; distance++) {
+        for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+            int tile = tile_num_in_direction(obj_dude->tile, rotation, distance);
+            if (tile >= 0 && tile < HEX_GRID_SIZE && obj_blocking_at(obj, tile, elevation) == NULL) {
+                return tile;
+            }
+        }
+    }
+
+    return obj_dude->tile;
+}
+
+// One companion from the copy, onto the map and into the party. The stream stands at his object.
+static bool partyBackupRestore(DB_FILE* stream, int id, int pid, int savedTile, int savedElevation, int rotation,
+    int scriptIndex, const int* vars, int varCount)
+{
+    Object* obj;
+    if (obj_read_detached(stream, &obj, obj_dude->elevation) != 0 || obj == NULL) {
+        return false;
+    }
+    if (obj->pid != pid) {
+        obj_erase_object(obj, NULL);
+        return false;
+    }
+
+    obj_move_to_tile(obj, partyBackupPlaceTile(obj, savedTile, savedElevation), obj_dude->elevation, NULL);
+    obj_set_rotation(obj, rotation, NULL);
+
+    if (scriptIndex != -1 && obj_new_sid_inst(obj, SCRIPT_TYPE_CRITTER, scriptIndex) != -1) {
+        Script* script;
+        if (scr_ptr(obj->sid, &script) != -1 && varCount > 0) {
+            if (script->scr_num_local_vars <= 0) {
+                script->scr_num_local_vars = varCount;
+            }
+            script->scr_local_var_offset = map_malloc_local_var(script->scr_num_local_vars);
+            int n = varCount < script->scr_num_local_vars ? varCount : script->scr_num_local_vars;
+            if (map_local_vars != NULL) {
+                memcpy(map_local_vars + script->scr_local_var_offset, vars, sizeof(int) * n);
+            }
+        }
+    }
+
+    obj->id = id;
+    if (partyMemberAdd(obj) != 0 || !isPartyMember(obj)) {
+        trace_event(TRACE_WARN, "party-restore-refused", "id=%d pid=%d", id, pid);
+        return false;
+    }
+    queue_adopt_orphans(obj);
+
+    trace_event(TRACE_WARN, "party-restore", "id=%d pid=%d tile=%d elev=%d sid=%08x vars=%d last=%d items=%d hp=%d",
+        obj->id, obj->pid, obj->tile, obj->elevation, obj->sid, varCount, varCount > 0 ? vars[varCount - 1] : 0, obj->data.inventory.length,
+        obj->data.critter.hp);
+    return true;
+}
+
+// The copy's section of SAVE.DAT, `length` bytes from where `stream` stands (combat_rt.cc). Returns the bytes
+// used, -1 if it could not be read. Whether the load may stand is partyMemberLoadUnresolved's to say.
+int partyMemberBackupRead(DB_FILE* stream, int length)
+{
+    long start = db_ftell(stream);
+    int count;
+    if (start < 0 || db_freadInt(stream, &count) == -1 || count < 0 || count > PARTY_BACKUP_MAX) {
+        return -1;
+    }
+
+    int restored = 0;
+    for (int index = 0; index < count; index++) {
+        int recordLength;
+        if (db_freadInt(stream, &recordLength) == -1 || recordLength < 4 || recordLength > length) {
+            return -1;
+        }
+        long recordEnd = db_ftell(stream) + recordLength;
+        int valid;
+        if (recordEnd > start + length || db_freadInt(stream, &valid) == -1) {
+            return -1;
+        }
+
+        int id = -1;
+        int pid = -1;
+        int tile = -1;
+        int elevation = 0;
+        int rotation = 0;
+        int scriptIndex = -1;
+        int varCount = 0;
+        int vars[PARTY_BACKUP_MAX_VARS];
+        bool ok = valid == 1
+            && db_freadInt(stream, &id) == 0
+            && db_freadInt(stream, &pid) == 0
+            && db_freadInt(stream, &tile) == 0
+            && db_freadInt(stream, &elevation) == 0
+            && db_freadInt(stream, &rotation) == 0
+            && db_freadInt(stream, &scriptIndex) == 0
+            && db_freadInt(stream, &varCount) == 0
+            && varCount >= 0 && varCount <= PARTY_BACKUP_MAX_VARS;
+
+        bool missing = false;
+        for (int m = 0; ok && m < partyLoadMissingCount; m++) {
+            missing = missing || partyLoadMissingIds[m] == id;
+        }
+        if (missing && partyMemberFindObjFromPid(pid) == NULL) {
+            for (int v = 0; ok && v < varCount; v++) {
+                ok = db_freadInt(stream, &(vars[v])) == 0;
+            }
+            if (ok && partyBackupRestore(stream, id, pid, tile, elevation, rotation, scriptIndex, vars, varCount)) {
+                restored++;
+            } else {
+                trace_event(TRACE_WARN, "party-restore-failed", "id=%d pid=%d", id, pid);
+            }
+        }
+
+        if (db_ftell(stream) > recordEnd || db_fseek(stream, recordEnd, SEEK_SET) != 0) {
+            return -1;
+        }
+        partyLoadUnresolved = partyLoadMissingCount - restored;
+    }
+
+    // A companion back on the map: any other critter of his proto that is not him goes, as on every map change.
+    if (restored > 0) {
+        partyFixMultipleMembers();
+    }
+
+    trace_event(TRACE_STATE, "party-backup-load", "records=%d missing=%d restored=%d", count, partyLoadMissingCount,
+        restored);
+    return (int)(db_ftell(stream) - start);
+}
+
+// Companions of the save being loaded that neither its map nor its copy had.
+int partyMemberLoadUnresolved()
+{
+    return partyLoadUnresolved;
 }
 
 } // namespace fallout

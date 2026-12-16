@@ -1,0 +1,32 @@
+# THE KEYBOARD'S D: ONE PRESS, ONE DODGE (from Fallout 2 Realtime's review 2026-11-30; F1 port 2026-12-02). A held key
+# comes back as the same code again and again (the engine's own repeat: after 500 ms, then every 80 ms), and every one
+# asked for a dodge -- a buzz a dozen times a second during a slide, the next dodge the moment it ended. D is held 1.6 s
+# here (a dozen repeats), then tapped once more: two presses, two asks. (The `sdlkey` step goes through SDL's queue as a
+# real key, but the arrows' walk reads SDL_GetKeyboardState, which never sees it: each ask is refused why=no-direction
+# -- what this counts is the asking.)
+# THE CONTROL: R (the reload; nothing in hand, so a buzz) held 1.6 s the same way comes back a dozen times -- the proof
+# that a held key repeats here at all, so the two asks above are D's filter at work and not a harness that never
+# repeats. A knife raider far off makes it a fight.
+name dodge-key-repeat
+map DESERT1.MAP
+seed 1
+duration 8
+dude tile 20100 rot 2
+dude hp 300
+
+spawn 16777291 22500 rot 5 wield 4 hostile
+
+sdlkey 2000 D 1
+sdlkey 3600 D 0
+sdlkey 4500 D 1
+sdlkey 4600 D 0
+# the control
+sdlkey 5200 R 1
+sdlkey 6800 R 0
+note +600 end
+
+# the checks (run.js)
+expect-count 2 \[INPUT/kbm-key\] key=D
+expect-count 2 \[INPUT/dodge-press\] .*src=key
+expect-count 2 \[ACTION/dodge-refused\] why=no-direction .*src=key
+expect-count >=8 \[INPUT/kbm-key\] key=R

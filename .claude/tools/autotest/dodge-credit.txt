@@ -1,0 +1,46 @@
+# NO DODGE ON THE AP HIS OWN ATTACK STILL OWES (from Fallout 2 Realtime's review 2026-11-30; F1 port 2026-12-02). The
+# dude's attack AP is charged at its COMMIT -- for a throw, where it lands -- and he is free once it has left his hand. A
+# dodge in that gap that counted the pool alone was bought on credit: the landing charged on top and the pool went below
+# zero. Agility 1 (a pool of 5), a frag grenade (4 AP) on RB thrown at a pistol raider 12 hexes off (it keeps its
+# distance, so the grenade flies a while): with 1 AP really free, every dodge in the flight is refused (why=ap owed=4),
+# and the RB probes after it find the pool at 1 or more, never below zero.
+name dodge-credit
+map DESERT1.MAP
+seed 1
+duration 11
+dude tile 20100 rot 2
+dude stat AG 1
+dude stat ST 6
+dude stat PE 8
+dude hp 300
+dude item 25 6
+dude quickslot rb 25
+
+spawn 16777291 22500 rot 5 wield 8 item 29 4 hostile hp 400
+
+# lock, throw
+axis 1500 LT 32767
+pad 2000 RB 1
+pad 2400 RB 0
+# B + stick while the grenade flies (the first may come in the wind-up)
+axis 2900 LX 32767
+tap +40 B
+axis +100 LX 0
+axis 3250 LX -32767
+tap +40 B
+axis +100 LX 0
+axis 3600 LX 32767
+tap +40 B
+axis +100 LX 0
+# probes: RB taps -- the raw pool in quick-throw-wait
+tap 4000 RB 100
+tap 4400 RB 100
+tap 4800 RB 100
+tap 5200 RB 100
+note +2000 end
+
+# the checks (run.js)
+expect \[ACTION/quick-throw\] target=
+expect \[ACTION/dodge-refused\] why=ap ap=\d owed=4
+expect-not \[ACTION/dodge\] n=
+expect-not quick-throw-wait\] ap=-

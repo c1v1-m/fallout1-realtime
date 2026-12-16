@@ -806,7 +806,8 @@ void gmouse_bk_process()
         // not asking. Movement comes from the left stick and targets come from the picker.
         // ...except for the mouse in the original's fight (MODS "Combat" Turn-based, a Steam Deck's trackpad beside
         // the pad): there the hex's AP number is how a click-walk is priced before it is paid.
-        bool tbMouse = combat_rt_tb_fight() && gamepad_ui_mouse_in_use();
+        // ...and for the right stick's cursor there (combat_rt_tb_cursor_on).
+        bool tbMouse = combat_rt_tb_fight() && (gamepad_ui_mouse_in_use() || combat_rt_tb_cursor_on());
         if (combat_rt_stick_walking() || (gamepad_ui_get_controller() != NULL && !tbMouse)) {
             Rect tmp;
             if (gmouse_3d_reset_flat_fid(&tmp) == 0) {
@@ -1026,7 +1027,11 @@ void gmouse_handle_event(int mouseX, int mouseY, int mouseState)
         }
 
         if (gmouse_3d_current_mode == GAME_MOUSE_MODE_CROSSHAIR) {
-            Object* target = object_under_mouse(OBJ_TYPE_CRITTER, false, map_elevation);
+            // The cursor of his turn: the one whose chance it shows.
+            Object* target = combat_rt_tb_cursor_target();
+            if (target == NULL) {
+                target = object_under_mouse(OBJ_TYPE_CRITTER, false, map_elevation);
+            }
             if (target != NULL) {
                 combat_attack_this(target);
                 gmouse_3d_hover_test = true;
@@ -2681,7 +2686,9 @@ static int gmouse_check_scrolling(int x, int y, int cursor)
     // frozen for it), and there the original's edge scroll is the only way a mouse player looks about.
     // ...unless the pad drives the fight: then the pad's pump runs the follow-cam there too, and the pointer
     // it glues on a target near the edge would drag the map (combat_rt_follow_cam_on).
-    if (combat_rt_follow_cam_on()) {
+    // The cursor of his turn (combat_rt_tb_cursor_on) scrolls while it is pushed against the edge, and only then.
+    bool atEdge = x <= scr_size.ulx || x >= scr_size.lrx || y <= scr_size.uly || y >= scr_size.lry;
+    if (!combat_rt_tb_cursor_edge(atEdge) && (combat_rt_tb_cursor_on() || combat_rt_follow_cam_on())) {
         return -1;
     }
 

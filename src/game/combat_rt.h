@@ -66,6 +66,193 @@ bool combat_rt_death_anim_pending();
 // caught by faction aggro carries it for the rest of the map's life even if it never acts.
 bool combat_rt_is_engaging(Object* obj);
 
+// SQUAD ORDERS (Fallout 2 Realtime, 2026-11-11): LT held + a D-pad tap orders every companion at once (gamepad_ui.cc).
+// ATTACK = the LT-locked target -- an enemy, or since 2026-11-14 a neutral, whose fight they then start -- is the
+// squad's focus, attacked first while it lives; FOLLOW / HOLD / CHARGE = COMBAT CONTROL's Distance "Stay close" /
+// "Stay" / "Charge", written as the dialogue's panel writes it (saved, shown there).
+// The realtime fight keeps to every Distance from now on. True when a companion took the order (the nearest says so
+// over its head); false = refused, no lock or nobody who can take it -- the caller buzzes. Fallout 1: always false.
+// Since design A it is combat_rt_squad_command(NULL, order, <the LT lock for ATTACK>, -1): the order names below. No
+// order NUMBER is saved anywhere (RTSQ keeps hold fire and the weapon pid, the traces print the names), so the list may
+// change, but every table indexed by it must follow: combat_rt.cc's three assert their length, gamepad_ui.cc's
+// gpui_squad_order_name keeps its own copy of the names.
+enum {
+    COMBAT_RT_ORDER_ATTACK, // design B, Up
+    COMBAT_RT_ORDER_FOLLOW, // design B, Down
+    COMBAT_RT_ORDER_HOLD, // design B, Left
+    COMBAT_RT_ORDER_CHARGE, // design B, Right
+    COMBAT_RT_ORDER_GO, // design A: walk to a tile and hold it (the post)
+    COMBAT_RT_ORDER_HOLD_FIRE, // design A: start no attack
+    COMBAT_RT_ORDER_OPEN_FIRE, // design A: hold fire lifted
+    COMBAT_RT_ORDER_HEAL_ME, // design A: come and dose the dude
+    COMBAT_RT_ORDER_NO_HEALING, // design A: Y, the medic opt-out -- they keep their supplies from him
+    COMBAT_RT_ORDER_HEAL_AGAIN, // design A: Y, the opt-out lifted
+    COMBAT_RT_ORDER_KEEP_DISTANCE, // design A: R3, Distance "Snipe" -- back off from what comes near (2026-11-17)
+    COMBAT_RT_ORDER_COUNT,
+};
+bool combat_rt_squad_order(int order);
+
+// --- SQUAD COMMAND (Fallout 2 Realtime, 2026-11-12, his design "A": „přidej nestřílej a vyléčit mě, změň zbraň, můžu
+// mu i říkat kam má jít?“). LT + A opens the squad command mode (gamepad_ui.cc); everything it orders lands here.
+// GO -- a tile they walk to and hold, the post -- was taken out on 2026-11-13 („nehodí se to do této action oriented
+// verze“; Y's healing switch, NO HEALING / HEAL AGAIN, came in then and stays) and came back on 2026-11-14, his „no to
+// jsem myslel že vrátíš“.
+// `who` everywhere: NULL = every companion on the dude's map and floor, alive and not knocked out ("All"), else that
+// one party member. Nothing here draws or plays a sound -- the mode clicks on true and buzzes on false. Every order
+// floats one line over the nearest companion of `who` that took it ("On it.", "Coming.", "Holding.", "Charging!",
+// "Moving.", "Holding fire.", "Weapons free.", "Hold still.", "Saving supplies.", "I'll patch you up.", "Got it."), a
+// refusal with words to it over the nearest one asked ("No meds.", "You're fine.", "Can't get there.", "Out of
+// ammo."; "Can't reach you." comes later, from a HEAL ME that gives up). Traced as [ACTION/squad-order] order= target=
+// companions= skipped= why= speaker= t= who= tile=. Fallout 1: every order false, every query empty.
+//
+// Hold fire and the weapon pick are SAVED (the realtime chunk's RTSQ section, by object id) and kept across maps, and
+// so is NO HEALING (it is the dialogue's opt-out, saved in the chunk's own list); the posts, every focus and a HEAL ME
+// on its way end with a map change or a load. A load or a new game resets all of it before the save's own are read.
+
+// The order to `who`. Returns true when at least one companion took it.
+//   ATTACK     `target` must be an enemy or a neutral, alive on this floor and not on his side (the mode offers it where
+//              combat_rt_squad_kind says ENEMY or NEUTRAL -- a neutral only in his sight): NULL / dead / gone ->
+//              false why=no-target, his side -> why=friend. A neutral is taken since 2026-11-14 (his „Ano, i na
+//              neutrály“), and the order does not make it hostile: the companions go for it, and their first blow that
+//              reaches it (a hit, or a miss with nothing behind it to take the round) turns it and its team on them, by
+//              vanilla's retaliation. For All it becomes the squad's focus (design B: a red chevron over it, everyone's
+//              own focus cleared); for one, that one's own focus (a chevron too). Lifts hold fire and ends the post of
+//              whoever took it.
+//   FOLLOW     Distance "Stay close" (design B) plus the regroup: posts and own foci end; for All the squad's focus
+//              too; for one, it ignores the squad's focus till its next ATTACK.
+//   HOLD       Distance "Stay" (design B). Posts stay.
+//   CHARGE     Distance "Charge" (design B); lifts hold fire and ends the post. party.txt-refused ones are skipped
+//              (Vic will not charge): skipped=, and false when nobody could.
+//   GO         `tile` (combat_rt_squad_tile_free): they walk there and hold it -- "Stay" at that tile, in a fight and
+//              out of one, until FOLLOW, another GO, CHARGE, ATTACK, a floor or map change, or a load. All: the
+//              nearest the tile itself, the others the nearest free tiles round it, one each. A tile nothing may stand
+//              on -> false why=tile; nobody can reach it -> false why=no-route; both "Can't get there." (a pathfinder
+//              search per companion: on A, never per frame).
+//   HOLD FIRE / OPEN FIRE   no new attack / attacks again. Ask combat_rt_squad_holds_fire(who) which one X gives.
+//   HEAL ME    the one chosen, or for All the nearest that carries a stimpak, super stimpak, healing powder or a kit
+//              (and is a biped), comes and doses the dude past the medic's threshold, cooldown and opt-out. Refused:
+//              dude unhurt -> why=fine "You're fine."; nobody with supplies -> why=no-meds "No meds.".
+//   NO HEALING / HEAL AGAIN   the party dialogue's "(Stop patching me up. Save your supplies.)" / "(You can patch me
+//              up again.)" for every one of `who`: the very state that line toggles
+//              (combat_rt_medic_set_treats_player), saved with it. Only the medic beat asks it -- HEAL ME goes past it
+//              -- and nothing else changes (no Distance, no hold fire; a HEAL ME on its way goes on). One already so
+//              counts as taken, as with X. Its line comes from the nearest one that carries something to heal with
+//              (else the nearest). Ask combat_rt_squad_medic_off(who) which one Y gives. Refused without a
+//              word: no medic beat at all (combat_rt_medic_beat_enabled false) -> why=medic-off; the opt-out list full
+//              (RT_MEDIC_OPTOUT_MAX ids, one per companion: no real party gets there) -> that one skipped, why=full
+//              when nobody took it.
+// `target` is read for ATTACK only, `tile` for GO only.
+bool combat_rt_squad_command(Object* who, int order, Object* target, int tile);
+
+// The companions the mode steps through with LB / RB after "All": every one on the dude's floor, alive, awake, nearest
+// the dude first. Fills out[] (up to max) and returns how many. Pointers are valid until the next frame of the world
+// (or a combat_rt_set_squad_mode_hooks forget call names one).
+int combat_rt_squad_members(Object** out, int max);
+
+// Whether `who` holds its fire -- for All, true only when every one of them does (the legend's "X Open fire"); false
+// with nobody there. X then gives HOLD_FIRE when false, OPEN_FIRE when true.
+bool combat_rt_squad_holds_fire(Object* who);
+
+// Whether `who` keeps its supplies from him -- the medic opt-out the party dialogue line toggles, which NO HEALING sets
+// (combat_rt_medic_treats_player false) -- for All, true only when every one of them does (the legend's "Y Heal me
+// again"); false with nobody there. Y then gives NO_HEALING when false, HEAL_AGAIN when true. The same list as the
+// order's, so the legend turns with a press. While combat_rt_medic_beat_enabled() is false (the medic opt-out block
+// below; the dialogue hides its line on that test) the mode has no Y at all. Fallout 1: always false.
+bool combat_rt_squad_medic_off(Object* who);
+
+// What the critter under the cursor is, for the label over it: ENEMY "ATTACK" (red), NEUTRAL "ATTACK" (yellow), DUDE
+// "HEAL ME", COMPANION "WEAPON", NONE (no label, A buzzes -- one on his side who is no companion, a neutral he cannot
+// see, anything else; free ground is asked separately: combat_rt_squad_tile_free, GO). ENEMY and NEUTRAL are ATTACK's
+// rule: on this floor, alive, not on his side. ENEMY is the red outline the LT lock uses -- fighting him or hostile by
+// nature; NEUTRAL is everyone else there whom the lock would paint yellow: in his sight, or the one he is locked on
+// (2026-11-14, his „Ano, i na neutrály“: ATTACK on one starts that fight; one a roof or a wall hides reads NONE).
+// Fallout 1 (no squad): never NEUTRAL.
+enum {
+    COMBAT_RT_SQUAD_KIND_NONE,
+    COMBAT_RT_SQUAD_KIND_ENEMY,
+    COMBAT_RT_SQUAD_KIND_DUDE,
+    COMBAT_RT_SQUAD_KIND_COMPANION,
+    COMBAT_RT_SQUAD_KIND_NEUTRAL,
+};
+int combat_rt_squad_kind(Object* obj);
+
+// Who would answer HEAL ME from `who` now, or NULL -- then `why` (may be NULL) is "fine" (he is unhurt: his HP plus a
+// heal still coming in reaches his maximum), "no-meds" (nobody of `who` carries anything to heal with, or only
+// non-bipeds do) or "no-companions". The label greys out on NULL. Cheap (inventory scans).
+Object* combat_rt_squad_healer(Object* who, const char** why);
+
+// GO's tile test, cheap enough for every frame: a valid tile on the dude's floor, nothing standing on it (wall,
+// scenery, critter -- the dude too), not the black past the map's edge.
+bool combat_rt_squad_tile_free(int tile);
+// Can somebody of `who` get there? A pathfinder search (up to 12000 nodes, the nearest few companions): ask on a
+// cursor tile change, not every frame; the last answer is kept. The order itself searches again when given.
+bool combat_rt_squad_can_reach(Object* who, int tile);
+
+// WEAPON. The weapons companion `c` carries that its body has the art to hold (one per kind: the one in hand, else the
+// fullest), for the radial wheel titled with object_name(c), plus the mode's own "Auto" segment. Returns how many.
+int combat_rt_squad_weapons(Object* c, Object** out, int max);
+// Its current pick: the weapon's pid, -1 = Auto (the AI's own choice).
+int combat_rt_squad_weapon_pick(Object* c);
+// Can it fire that one now (rounds in it, or rounds for it in its pack; melee and thrown always)? For greying a dry gun.
+bool combat_rt_squad_weapon_ready(Object* c, Object* item);
+// The pick: `item` (one of combat_rt_squad_weapons) or NULL = Auto. The weapon goes in its hand at its next free
+// beat -- after the mode, the world moving again -- and the realtime AI keeps to it while it carries it and can fire
+// it; without either it falls back to the AI's choice and says "Out of ammo." once. False = refused: not its own, no
+// art for it, or dry with nothing to load ("Out of ammo."). Says "Got it." on true. Logged order=weapon.
+bool combat_rt_squad_set_weapon(Object* c, Object* item);
+// The pick forgotten without a word -- COMBAT CONTROL's "Use best weapon" (game_dialog.cc) chooses for it instead.
+void combat_rt_squad_forget_weapon(Object* c, const char* why);
+
+// ARMOR (2026-11-17): COMBAT CONTROL's "Use best armor" from the companion's wheel. Can `c` wear armour at all (a party
+// member, a biped, not the one vanilla's button leaves out)? The armour it would put on -- the best in its pack, better
+// than what it wears -- or NULL. And the putting on: says "Suiting up." (or "Nothing better." and false).
+bool combat_rt_squad_can_wear_armor(Object* c);
+Object* combat_rt_squad_best_armor(Object* c);
+bool combat_rt_squad_wear_best_armor(Object* c);
+
+// Who said the last order's line ("Keeping my distance.", "Got it.", "No meds." ...), or NULL: the mode, open after an
+// order since 2026-11-17, moves his name aside for it.
+Object* combat_rt_squad_last_speaker();
+
+// Its post's tile (GO), or -1 -- for drawing the posts while the mode is up.
+int combat_rt_squad_post_of(Object* c);
+// Its focus now -- its own (ATTACK to it alone), else the squad's -- or NULL; `c` NULL = the squad's. Every live focus
+// has a red chevron over it, drawn by combat_rt.
+Object* combat_rt_squad_focus_of(Object* c);
+
+// The mode is up (true) or gone (false). From the opening the whole world SLOWS DOWN, eased, over 1.5 s of real time
+// (his pick 2026-11-12: first a slowdown, then the stop) and then holds still exactly as under a radial wheel (the
+// combat model, AP, cooldowns; gamepad_ui stops the engine's own processes with map_disable_bk_processes once
+// combat_rt_squad_mode_frozen says so). The pad is the mode's from the first frame (the stick walks nobody). On the
+// close everything runs at full speed at once. Call on every open and close edge; `why` is traced ([FLOW/squad-mode]
+// open|close why=; slow and freeze lines in between). A load or a new game closes it here too (the mode must reset
+// itself then: its forget hook is called with NULL).
+void combat_rt_squad_mode_set_open(bool open, const char* why);
+bool combat_rt_squad_mode_is_open();
+// The mode is up and its slowdown has run out: the world holds still (gamepad_ui's hold of the background processes).
+bool combat_rt_squad_mode_frozen();
+
+// How fast the world runs against real time, for the clocks outside combat_rt -- the animation scheduler's
+// (animation.cc) and the game clock's (scripts.cc): 1 normally, the squad command mode's eased slowdown while it runs
+// (never under 0.05), 0 once the mode holds the world still. Fallout 1: always 1.
+float combat_rt_world_rate();
+
+// The mode's two hooks into combat_rt, both optional (NULL = none). `overlay` draws on top of the world overlay (after
+// the blast rings, the tracers and the chevrons) for every repainted rect: window coordinates, tile_overlay_line into
+// `rect`, nothing that reads objects without checking them. `forget(obj)` is called right before `obj` is freed (a
+// script's destroy, a corpse removed), and forget(NULL) before every object goes (a map change, a load, a new game,
+// the game's end) -- clear every pointer the mode keeps. It may be called while the mode is closed, or before it
+// was ever opened.
+struct Rect;
+typedef void (*CombatRtSquadOverlayFn)(struct Rect* rect, int elevation);
+typedef void (*CombatRtSquadForgetFn)(Object* obj);
+void combat_rt_set_squad_mode_hooks(CombatRtSquadOverlayFn overlay, CombatRtSquadForgetFn forget);
+
+// scripts.cc, around a companion's critter_p_proc heartbeat: true while a post (GO) or a HEAL ME must not be undone by
+// its party script's follow. The heartbeat then runs with GVAR_PARTY_NO_FOLLOW set -- vanilla's own switch, which
+// every companion's follow asks first.
+bool combat_rt_party_follow_held(Object* critter);
+
 // Manual END COMBAT -- the realtime replacement for vanilla's Enter key / the interface bar's
 // END COMBAT button, both of which live in the dormant turn-based path and are unreachable here.
 // It is NOT an escape hatch: exactly like vanilla's combat_end(), it only succeeds when every
@@ -195,6 +382,9 @@ bool combat_rt_forgive_stray(Object* attacker, Object* bystander, Object* intend
 // scan around, so a back turned to you is not a permanent blind spot. See rt_idle_look_around.
 void combat_rt_set_look_around(bool enabled);
 bool combat_rt_get_look_around();
+// MODS "RT reloads empty" (cfg rt_reload_empty): an attack with an empty magazine reloads, if there is ammo to load.
+void combat_rt_set_rt_reload(bool enabled);
+bool combat_rt_get_rt_reload();
 
 // MODS "Script combat turns" (cfg script_turns, default on = vanilla): every scripted critter on the
 // map gets the combat event vanilla gives it each turn -- the start of its turn while it fights, the
@@ -203,6 +393,29 @@ void combat_rt_set_script_turns(bool enabled);
 bool combat_rt_get_script_turns();
 void combat_rt_set_free_move(bool enabled);
 bool combat_rt_get_free_move();
+
+// THE DODGE (MODS "Dodge", cfg dodge): in a realtime fight, and out of a fight in both modes (never in a
+// Turn-based one), B with the left stick pushed -- the keyboard's D with the arrows -- is a quickstep that way
+// (combat_rt.cc, the dodge's state block). The pad's hook asks with the stick (screen space, y down); the
+// keyboard asks with fromKeyboard and the arrows are read when it is acted on, on the frame's tick.
+void combat_rt_request_dodge(float x, float y, bool fromKeyboard);
+// True while his dodge's slide owns the dude (action_attack spares it like a reload: an enemy's swing
+// starting does not end it; the commit decides what the blow does).
+bool combat_rt_dude_dodging(Object* critter);
+// How fast the world runs against real time: less than 1 while a perfect dodge slows it.
+float combat_rt_world_rate();
+void combat_rt_set_dodge(bool enabled);
+bool combat_rt_get_dodge();
+// A blast that is no attack in flight (action_explode: a charge, a trap, a script's explosion) inside his dodge's
+// i-frames: true when `critter` is the dude then (not the blast's target), and the dude off the extras' list.
+// (Attack is combat_defs.h's; declared, not included.)
+struct Attack;
+bool combat_rt_dodge_spares(Object* critter);
+void combat_rt_dodge_spare_extras(struct Attack* attack);
+// The dude was just put down elsewhere on the map without a load (scripts.cc: an elevator to another floor of the
+// same map; a script's move_to): a dodge he was in ends there, its pose too. Called after the move; nothing to do,
+// and nothing done, when he was not dodging.
+void combat_rt_dude_teleported();
 // Free movement: the offset the dude stands at on his tile, for dude_stand to keep instead of
 // re-centring him. False = re-centre as vanilla (free movement off, or he is on another tile).
 bool combat_rt_dude_rest_offset(int* x, int* y);
@@ -253,7 +466,8 @@ const char* combat_rt_aim_refusal();
 void combat_rt_aim_highlight_on();
 void combat_rt_aim_highlight_off();
 
-// Per-companion "stop patching me up", set from the dialogue. Keyed by object id so it survives
+// Per-companion "stop patching me up", set from the dialogue -- and since 2026-11-13 by Y in the
+// squad command mode too (NO HEALING / HEAL AGAIN, the same state). Keyed by object id so it survives
 // map changes and loads. Only the PLAYER is refused -- the medic still doses itself and other
 // allies. combat_rt_medic_optout_load treats a missing chunk as "not in this save" and defaults
 // to everyone healing you, which is what makes the save format change backward compatible.
@@ -262,9 +476,15 @@ void combat_rt_aim_highlight_off();
 // the conversation closes. Pass NULL to cancel a standing request.
 void combat_rt_request_step_back(Object* npc);
 
+// Is there a medic beat at all (cfg medic_enabled, realtime on)? Without one the dialogue offers no
+// "stop patching me up" line and the squad command mode no Y.
 bool combat_rt_medic_beat_enabled();
 bool combat_rt_medic_treats_player(Object* npc);
 void combat_rt_medic_set_treats_player(Object* npc, bool treats);
+// The realtime SAVE CHUNK (load/save handler #26, second to last): the medic opt-outs, the AP pool (RTAP), the
+// quick slots (RTQS), then tagged sections -- RTFH (who was fighting the dude, restored on the same map) and
+// RTFM (the fled-enemy memory, Fallout 2). combat_rt_medic_optout_load treats any missing part as "not in this
+// save" and keeps the defaults; it never fails the load. Every read is EOF-safe (rt_save_read_int).
 void combat_rt_medic_optout_clear();
 int combat_rt_medic_optout_save(DB_FILE* stream);
 int combat_rt_medic_optout_load(DB_FILE* stream);
@@ -405,9 +625,9 @@ void combat_rt_set_realtime_pending(int realtime);
 void combat_rt_apply_combat_mode(const char* why);
 
 // combat_begin, Turn-based only: an original fight starts. What the world layer was doing to the dude
-// stops here (the free mover, a cut weapon swap, a queued loot walk, the HP roll only the main loop
-// ticks, a radial wheel and its pause of the engine's background processes) and he stands on his hex's
-// centre, where vanilla's hex steps start.
+// stops here (the free mover, a dodge's slide and its i-frames, a cut weapon swap, a queued loot walk, the
+// HP roll only the main loop ticks, a radial wheel and its pause of the engine's background processes) and he
+// stands on his hex's centre, where vanilla's hex steps start.
 void combat_rt_tb_fight_begin();
 
 // THE PAD IN A TURN-BASED FIGHT (MODS "Combat", D6). The fight blocks inside combat(), so gamepad_ui pumps
@@ -425,6 +645,17 @@ void combat_rt_tb_world_tick();
 // The follow camera owns the view: always in realtime and between fights; in a Turn-based fight only while
 // the pad drives (a mouse player scrolls by the edge there, as in the original). gmouse's edge scroll asks.
 bool combat_rt_follow_cam_on();
+
+// THE CURSOR ON HIS TURN in a turn-based fight (right stick, or a Steam Deck's trackpad; combat_rt.cc).
+bool combat_rt_tb_cursor_on();
+// The stick (or a real mouse beside the pad) moves it: up if it was not.
+void combat_rt_tb_cursor_wake(bool stick);
+// The enemy a click would attack, or NULL.
+Object* combat_rt_tb_cursor_target();
+// Is the pointer over the world, not over the bar or a window?
+bool combat_rt_tb_cursor_over_world();
+// May the original's edge scroll run for it (`atEdge`: the pointer is on the screen's edge)?
+bool combat_rt_tb_cursor_edge(bool atEdge);
 
 // True while the player is actively feeding movement input (within a short grace
 // window of the last WASD/stick step). actions.cc uses this to suppress the dude's
@@ -518,6 +749,7 @@ Object* combat_rt_quick_throw_target();
 bool combat_rt_request_throw(Object* target);
 bool combat_rt_player_attack_pending();
 bool combat_rt_dude_targeted();
+Object* combat_rt_dude_attacker();
 bool combat_rt_dude_attacking();
 // Self-played tests only (autotest `sethp ... knock|ko`): knock a critter down, or out, with no damage.
 void combat_rt_test_knockdown(Object* critter, bool knockout);

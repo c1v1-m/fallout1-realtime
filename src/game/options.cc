@@ -11,6 +11,7 @@
 
 #include "game/art.h"
 #include "game/combat.h"
+#include "game/combat_rt.h"
 #include "game/combatai.h"
 #include "game/cycle.h"
 #include "game/game.h"
@@ -241,6 +242,9 @@ static int prfgrphs[PREFERENCES_WINDOW_FRM_COUNT] = {
 // 0x661D30
 static Size ginfo[OPTIONS_WINDOW_FRM_COUNT];
 
+// 0x661E74 (declared here, not in address order: the pause menu's pad plates restore its bare art from it)
+static unsigned char* opbmp[OPTIONS_WINDOW_FRM_COUNT];
+
 // 0x661D48
 static MessageList optn_msgfl;
 
@@ -348,32 +352,55 @@ static void options_tick_cursor(bool* shown, int* lastX, int* lastY, unsigned in
 #define OPTIONS_CONTROLS_PAD 14
 #define OPTIONS_CONTROLS_GAP 12
 
-// "Y Controls" under DONE: the bar's Y badge, the word in the menu's gold (a resting button's label colour). The
-// strip between the last button and the panel's frame is bare art no button repaints. The menu's label font (103) is
-// 16 px tall and that strip 15, so the word is in the small interface font, its 7 px capitals centred on the badge.
-static void options_draw_pad_hint()
+// One plate: the strip (15 rows around `cy`) back to its bare art first -- X's word changes with every press --
+// then the bar's badge for `face` and the word beside it, centred.
+static void options_draw_pad_plate(int cy, char face, const char* word)
 {
     int width = ginfo[OPTIONS_WINDOW_FRM_BACKGROUND].width;
     int height = ginfo[OPTIONS_WINDOW_FRM_BACKGROUND].height;
-    int buttonHeight = ginfo[OPTIONS_WINDOW_FRM_BUTTON_ON].height;
     unsigned char* buf = win_get_buf(optnwin);
-
-    // The rows start at y 17 and step by a button and 3 px (OptnStart); the badge's disc is 15 px.
-    int cy = 17 + OPTIONS_MENU_COUNT * (buttonHeight + 3) - 3 + 7;
-    if (buf == NULL || cy + 7 >= height) {
+    unsigned char* art = opbmp[OPTIONS_WINDOW_FRM_BACKGROUND];
+    if (buf == NULL || art == NULL || cy - 7 < 0 || cy + 7 >= height) {
         return;
     }
+    for (int y = cy - 7; y <= cy + 7; y++) {
+        memcpy(buf + width * y, art + width * y, width);
+    }
 
-    const char* word = "Controls";
     int oldFont = text_curr();
     text_font(101);
     int wordWidth = text_width(word) + 1;
     int x = (width - (17 + wordWidth)) / 2;
     if (x >= 0) {
-        intface_pad_face(buf, width, width, height, x + 7, cy, 'Y');
+        intface_pad_face(buf, width, width, height, x + 7, cy, face);
         text_to_buf(buf + width * (cy - 3) + x + 17, word, wordWidth, width, colorTable[18979] | FONT_SHADOW);
     }
     text_font(oldFont);
+}
+
+// "Y Controls" under DONE: the bar's Y badge, the word in the menu's gold (a resting button's label colour). The
+// strip between the last button and the panel's frame is bare art no button repaints. The menu's label font (103) is
+// 16 px tall and that strip 15, so the word is in the small interface font, its 7 px capitals centred on the badge.
+static void options_draw_pad_hint()
+{
+    int height = ginfo[OPTIONS_WINDOW_FRM_BACKGROUND].height;
+    int buttonHeight = ginfo[OPTIONS_WINDOW_FRM_BUTTON_ON].height;
+
+    // The rows start at y 17 and step by a button and 3 px (OptnStart); the badge's disc is 15 px.
+    int cy = 17 + OPTIONS_MENU_COUNT * (buttonHeight + 3) - 3 + 7;
+    if (win_get_buf(optnwin) == NULL || cy + 7 >= height) {
+        return;
+    }
+
+    options_draw_pad_plate(cy, 'Y', "Controls");
+
+    // "X Turn-based" (or "X Realtime") in the TOP strip (his "Ano, přidej" 2026-12-02): X switches the combat mode,
+    // and the plate names the mode a press switches TO -- MODS "Combat"'s other value; the game switches as soon as
+    // no fight is on. The panel has no room for both plates in the bottom strip; the top one, between the frame and
+    // the first button (y 17) and the rivets at its corners, is the same bare art.
+    const char* modeWord = combat_rt_get_realtime_pending() != 0 ? "Turn-based" : "Realtime";
+    options_draw_pad_plate(9, 'X', modeWord);
+    trace_event(TRACE_FLOW, "pause-hint", "x=%s y=Controls", modeWord);
 }
 
 // A pad button pressed AFTER it has been seen released: the Y that opened the window is still down as it opens.
@@ -524,9 +551,6 @@ static void options_show_controls()
 
 // 0x661E70
 static int prfwin;
-
-// 0x661E74
-static unsigned char* opbmp[OPTIONS_WINDOW_FRM_COUNT];
 
 // This array stores backup for only integer-representable prefs. Because
 // `player_speedup` is not a part of prefs enum, it's value is stored in
@@ -715,6 +739,7 @@ int do_options()
     bool optnPrevA = false;
     bool optnPrevB = false;
     bool optnPrevY = false;
+    bool optnPrevX = false;
     bool optnCursorShown = true;
     int optnCursorX = 0;
     int optnCursorY = 0;
@@ -723,14 +748,15 @@ int do_options()
     if (optnPad != NULL) {
         gamepad_ui_set_self_nav(true);
         options_gamepad_highlight(optnSel);
-        options_draw_pad_hint(); // "Y Controls" under the buttons (from Fallout 2 Realtime)
+        options_draw_pad_hint(); // "X Turn-based" over the buttons, "Y Controls" under them (from Fallout 2 Realtime)
         win_draw(optnwin);
         mouse_get_position(&optnCursorX, &optnCursorY);
         gmouse_set_cursor(MOUSE_CURSOR_NONE);
         optnCursorShown = false;
-        // Seeded as HELD: a Y down as the menu opens is no press.
+        // Seeded as HELD: a Y or an X down as the menu opens is no press.
         SDL_GameControllerUpdate();
         optnPrevY = SDL_GameControllerGetButton(optnPad, SDL_CONTROLLER_BUTTON_Y) != 0;
+        optnPrevX = SDL_GameControllerGetButton(optnPad, SDL_CONTROLLER_BUTTON_X) != 0;
     }
 
     int rc = -1;
@@ -750,6 +776,7 @@ int do_options()
             bool aNow = SDL_GameControllerGetButton(optnPad, SDL_CONTROLLER_BUTTON_A) != 0;
             bool bNow = SDL_GameControllerGetButton(optnPad, SDL_CONTROLLER_BUTTON_B) != 0;
             bool yNow = SDL_GameControllerGetButton(optnPad, SDL_CONTROLLER_BUTTON_Y) != 0;
+            bool xNow = SDL_GameControllerGetButton(optnPad, SDL_CONTROLLER_BUTTON_X) != 0;
 
             // A sub-screen or the CONTROLS window ran its own loop: the button that closed it is still down. Adopt
             // the live state, act on nothing this frame (Y is DONE on Preferences, so it often comes back held).
@@ -761,6 +788,7 @@ int do_options()
                 optnPrevA = aNow;
                 optnPrevB = bNow;
                 optnPrevY = yNow;
+                optnPrevX = xNow;
             }
 
             if (upNow && !optnPrevUp) {
@@ -786,6 +814,14 @@ int do_options()
                 // adopts whatever it was closed with.
                 gsound_play_sfx_file("ib1p1xx1");
                 options_show_controls();
+            } else if (xNow && !optnPrevX) {
+                // The combat mode (his "Ano, přidej" 2026-12-02): MODS "Combat"'s other value, the plate turns to
+                // the next one, and the game switches as soon as no fight is on (a press in a fight waits for its
+                // end, with "Turn-based combat." / "Realtime combat." in the box when it happens).
+                gsound_play_sfx_file("ib1p1xx1");
+                mods_toggle_combat_mode("pause-x");
+                options_draw_pad_hint();
+                win_draw(optnwin);
             }
 
             optnPrevUp = upNow;
@@ -793,6 +829,7 @@ int do_options()
             optnPrevA = aNow;
             optnPrevB = bNow;
             optnPrevY = yNow;
+            optnPrevX = xNow;
 
             options_tick_cursor(&optnCursorShown, &optnCursorX, &optnCursorY, &optnCursorMove);
         }

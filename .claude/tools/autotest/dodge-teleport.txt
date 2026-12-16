@@ -1,0 +1,40 @@
+# A MAP CHANGE IN THE MIDDLE OF A SLIDE ENDS THE DODGE WHOLE (from Fallout 2 Realtime's review 2026-11-30; F1 port
+# 2026-12-02). In Fallout 2 a grid to another floor of the same map loads nothing, and the dodge's prioritized pose
+# played on unowned on the new floor -- frozen in the duck, busy for ~3.5 s (combat_rt_dude_teleported fixed it there).
+# Fallout 1 has no such grid: every exit grid loads the map, the same one too (map_check_state), so here the load must
+# end it (an elevator to another floor of the same map loads nothing: dodge-elevator, why=teleported) --
+# combat_rt_notify_objects_freed's rt_abandon_encounter drops the slide (dodge-end why=map), the load's
+# anim_stop ends the pose's sequence, map_place_dude_and_mouse stands him. Staged with mapgo (a script's load_map) to the
+# same map, 60 ms into a slide in a fight, the stick let go first (as after a tapped dodge); then a walk.
+# `screen` = the presented frame:   1 0.5 s after arriving   2 1.5 s after   3 walking
+name dodge-teleport
+map CITY1.MAP
+seed 1
+duration 9
+cleararea 300
+dude tile 23916 rot 2
+dude stat AG 10
+dude hp 300
+
+spawn 16777291 26508 rot 0 wield 4 hostile
+
+axis 2000 LX 32767
+tap +40 B
+axis +30 LX 0
+mapgo +30 CITY1.MAP 23908 0
+screen 2600
+screen 3600
+# then walk
+axis 3800 LX -32767
+screen +400
+axis +200 LX 0
+note +600 end
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 .*cost=2
+expect \[FLOW/autotest\] mapgo t=\d+ map=CITY1.MAP idx=\d+ tile=23908 elev=0 rc=0
+expect \[ACTION/dodge-end\] n=1 why=map
+expect-not \[ACTION/dodge-end\] n=1 why=(done|blocked|taken)
+expect \[FLOW/map-load-stage\] done name=CITY1
+expect-count >=2 \[INPUT/stick\]
+expect-not \[WARN/(fm-unstick|move-unstick)

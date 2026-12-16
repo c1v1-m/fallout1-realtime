@@ -1,0 +1,28 @@
+# The walking rows' films (2026-12-15, „Yes, film them“): MODS opens on Travel speed (its film), UP onto Combat (its
+# film), then DOWN three onto Walk around people, whose film pops up. `screen` = the presented frame.
+name screen-mods-clip3
+map DESERT1.MAP
+seed 1
+duration 14
+dude tile 20100 rot 2
+
+open 1000 options
+tap 2200 DOWN
+tap 2700 DOWN
+tap 3200 A
+tap 4600 X
+screen 5600
+tap 6000 UP
+screen 7000
+tap 7400 DOWN
+tap 7700 DOWN
+tap 8000 DOWN
+screen 9000
+tap 9000 B
+tap 10200 B
+tap 11400 B
+note 13000 the world should be back
+
+expect \[FLOW/mods-clip\] key=travel-
+expect \[FLOW/mods-clip\] key=npcslide-
+expect \[FLOW/autotest\] end why=time .* modal=-1

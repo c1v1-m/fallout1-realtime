@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 
+#include "game/combat_rt.h"
 #include "game/game.h"
 #include "game/gconfig.h"
 #include "game/message.h"
@@ -96,7 +97,7 @@ static PerkDescription perk_data[PERK_COUNT] = {
     { NULL, NULL, -1, 1, -1, 0, -1, 0, { 0, 0, 0, 0, 0, 0, 0 } },
     { NULL, NULL, -1, 1, 31, 30, -1, 0, { 3, 0, 0, 0, 0, 0, 0 } },
     { NULL, NULL, -1, 1, 31, 20, -1, 0, { 0, 0, 0, 0, 0, 0, 0 } },
-
+    { NULL, NULL, 1, 9, -1, 0, -1, 0, { 0, 0, 0, 0, 0, 7, 0 } }, // Perfect Dodge
 };
 
 // 0x662964
@@ -106,6 +107,10 @@ static int perk_lev[PERK_COUNT];
 //
 // 0x662A64
 static MessageList perk_message_file;
+
+// Not in perk.msg (it lives in the game's own DAT), so its words are here.
+static char perk_perfect_dodge_name[] = "Perfect Dodge";
+static char perk_perfect_dodge_description[] = "In realtime fights, dodging an attack at the last moment slows time down and gives the dodge's Action Points back.";
 
 // 0x486550
 int perk_init()
@@ -137,6 +142,8 @@ int perk_init()
             perk_data[perk].description = messageListItem.text;
         }
     }
+    perk_data[PERK_PERFECT_DODGE].name = perk_perfect_dodge_name;
+    perk_data[PERK_PERFECT_DODGE].description = perk_perfect_dodge_description;
 
     return 0;
 }
@@ -160,7 +167,9 @@ int perk_load(DB_FILE* stream)
 {
     int perk;
 
-    for (perk = 0; perk < PERK_COUNT; perk++) {
+    perk_lev[PERK_PERFECT_DODGE] = 0; // read back by combat_rt's chunk, if the save has it
+
+    for (perk = 0; perk < PERK_VANILLA_COUNT; perk++) {
         if (db_freadInt(stream, &(perk_lev[perk])) == -1) {
             return -1;
         }
@@ -174,7 +183,7 @@ int perk_save(DB_FILE* stream)
 {
     int perk;
 
-    for (perk = 0; perk < PERK_COUNT; perk++) {
+    for (perk = 0; perk < PERK_VANILLA_COUNT; perk++) {
         if (db_fwriteInt(stream, perk_lev[perk]) == -1) {
             return -1;
         }
@@ -196,6 +205,11 @@ static bool perk_can_add(int perk)
     perkDescription = &(perk_data[perk]);
 
     if (perkDescription->max_rank == -1) {
+        return false;
+    }
+
+    // Nothing to offer where there is no dodge: MODS "Combat" on Turn-based, or "Dodge" off.
+    if (perk == PERK_PERFECT_DODGE && !(combat_rt_enabled() && combat_rt_get_dodge())) {
         return false;
     }
 
@@ -291,6 +305,22 @@ int perk_make_list(int* perks)
 int perk_level(int perk)
 {
     return perk >= 0 && perk < PERK_COUNT ? perk_lev[perk] : 0;
+}
+
+// A rank put in place as it is, with no requirement asked and no stat changed: for a perk that changes none
+// (a save's Perfect Dodge, a test's dude).
+void perk_set_level(int perk, int level)
+{
+    if (perk >= 0 && perk < PERK_COUNT && level >= 0) {
+        perk_lev[perk] = level;
+    }
+}
+
+// The perk's picture on the card (the skilldex list): the original's are in the perks' order, ours borrows
+// Dodger's.
+int perk_picture(int perk)
+{
+    return (perk == PERK_PERFECT_DODGE ? PERK_DODGER : perk) + 72;
 }
 
 // 0x486868

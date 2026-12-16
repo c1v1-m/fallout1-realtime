@@ -38,6 +38,12 @@ void interact_prompt_note_stick();
 // more -- with a single candidate there is nothing to choose and the stick must stay a cursor.
 int interact_prompt_candidate_count();
 void interact_prompt_trace_candidates();
+// The dude threw this item (a knife, a spear, a rock): it outranks everything in the prompt for a while.
+void interact_prompt_note_thrown(Object* item);
+// obj_use_door's answer on a shut locked door the dude used: opens = it opened for him (its script let it).
+void interact_prompt_note_locked_door(Object* door, bool opens);
+// A new map (obj_remove_all): the doors that opened and the throws belong to the old one.
+void interact_prompt_forget_map();
 
 // The nearest on-screen object the given SKILL would sensibly be aimed at, or NULL when nothing
 // nearby fits. Lets the pad park an armed skill cursor on the obvious target (first aid on the

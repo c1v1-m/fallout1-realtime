@@ -1,0 +1,16 @@
+# MODS film (2026-12-15, his „vyskočí okénko co to dělá“): Dodge On -- he steps out of every shot.
+name clip-dodge-1
+map DESERT1.MAP
+seed 1
+duration 9
+cfg dodge 1
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+dude stat AG 8
+reaction 0.05
+spawn 16777291 20900 rot 5 wield 8 item 29 12 hostile stat PE 10
+at 0 quickstep
+clip 1200 dodge-1 100 60 16777291
+
+expect clip-done name=dodge-1 pictures=100 written=1

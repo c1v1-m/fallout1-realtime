@@ -1,0 +1,23 @@
+# THE DODGE AGAINST A SWING (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): a knife raider right beside the
+# dude; the dude (bot policy quickstep) dodges AWAY from it -- toward the tile behind him -- `reaction` s after each
+# swing at him gets under way. A blow that lands while he steps off is a [COMBAT/dodge-iframe] kind=melee; one that lands
+# after the i-frames with him out of its reach is a [COMBAT/dodge-reach]. Either way it misses.
+name dodge-melee
+map DESERT1.MAP
+seed 1
+duration 14
+reaction 0.1
+dude tile 20100 rot 2
+dude stat AG 8
+dude stat EN 8
+dude hp 300
+
+spawn 16777291 20300 rot 5 wield 4 hostile hp 400
+
+# away from the raider (it stands south of him): toward a tile far to the north
+at 0 quickstep 10100
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 .*cost=2
+expect-count >=2 \[COMBAT/dodge-(iframe|reach)\] .*kind=melee
+expect-not \[COMBAT/dodge-iframe\] .*kind=(bullet|thrown|proj)

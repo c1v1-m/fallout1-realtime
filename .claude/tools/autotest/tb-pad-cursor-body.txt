@@ -1,0 +1,37 @@
+# TURN-BASED: THE CURSOR'S HAND (2026-12-14). A body to his left, a live raider beside him. The stick pushed at the
+# body makes the pointer the hand, and A is the original's click: he walks to it and the loot window opens.
+#   1 the hand over the body   2 the loot window
+name tb-pad-cursor-body
+map DESERT1.MAP
+seed 1
+duration 80
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 10
+dude stat PE 1
+dude hp 300
+dude skill small_guns 150
+dude wield 8
+dude item 29 24
+
+spawn 16777291 20900 rot 5 wield 4 hostile
+spawn 16777291 20504 rot 2 item 40 2 dead
+
+wait 0 turn 30000
+axis +200 RX -16000
+axis +0 RY 13000
+wait +50 hand 4000
+axis +0 RX 0
+axis +0 RY 0
+screen +700
+tap +200 A
+screen +2500
+tap +300 B
+note +500 end
+
+expect autotest\] start .*combat=tb
+expect \[INPUT/tb-pad\] cursor -> thing
+expect autotest\] modal win=
+expect-count 2 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout
+expect-not \[COMBAT/tb-attack\] who=DUDE

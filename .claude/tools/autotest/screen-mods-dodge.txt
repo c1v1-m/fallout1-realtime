@@ -1,0 +1,44 @@
+# The MODS row "Dodge" (from Fallout 2 Realtime, his pick „postav úskok“ 2026-11-30; F1 port 2026-12-02, „Yes, port
+# it“): PREFERENCES, X for MODS, then up onto Combat (row 0; MODS opens on Travel speed under it) and seven rows from
+# the top (the list wraps): Internal resolution, Screen resolution, Blast ring, Name the action, Projectiles, Bonus
+# Move, onto it. `screen` = the presented frame. Shots: 1 on "On" (the default), 2 LB -> "Off"; then RB back to On and
+# B out of all three. 29 rows at 480 lines (Combat and Dodge on one page since 2026-12-14): the window is 464 high, and
+# every row and both help lines must still be readable.
+name screen-mods-dodge
+map DESERT1.MAP
+seed 1
+duration 18
+dude tile 20100 rot 2
+
+# START tapped: the pause menu opens on the release, its highlight on SAVE GAME
+open 1000 options
+# SAVE -> LOAD -> PREFERENCES, A opens it
+tap 2200 DOWN
+tap 2700 DOWN
+tap 3200 A
+# X opens MODS from Preferences
+tap 4600 X
+# Travel speed up onto Combat, the top row, which wraps to the bottom: up seven rows onto Dodge
+tap 5400 UP
+tap 5800 UP
+tap 6200 UP
+tap 6600 UP
+tap 7000 UP
+tap 7400 UP
+tap 7800 UP
+tap 8200 UP
+screen 9000
+tap 9600 LB
+screen 10400
+tap 11000 RB
+# B closes MODS, B cancels Preferences, B shuts the pause menu
+tap 12000 B
+tap 13200 B
+tap 14400 B
+note 16500 the world should be back
+
+expect \[FLOW/mods-open\] by=x
+expect \[FLOW/mods-row\] row=Dodge value=Off
+expect \[FLOW/mods-row\] row=Dodge value=On
+expect-count 2 \[FLOW/mods-row\]
+expect \[FLOW/autotest\] end why=time .* modal=-1

@@ -210,6 +210,9 @@ void anim_set_reload_timing(Object* critter);
 // Brackets the registration (and the lock measurement) of a DRUG INJECTION: compute_tpf times it by
 // (AGI + INT + PE) / 3 on the reload/swap curve. See anim.cc.
 void anim_set_injection_timing(Object* critter);
+// Brackets the registration of the dude's DODGE pose (combat_rt.cc rt_dodge_register) with the slide's length:
+// compute_tpf gives that ANIM_DODGE_ANIM a bound of a frame per two slide lengths -- the slide steps it. See anim.cc.
+void anim_set_dodge_timing(Object* critter, float seconds);
 void anim_set_start_frame(Object* critter, int frame);
 // The reload animation (inside register_begin/end): the weapon's STAND loop, or for a pistol a
 // holster-and-draw (put-away + take-out). anim_is_reload_pose: is the body still in it?

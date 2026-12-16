@@ -1,0 +1,16 @@
+# MODS film (2026-12-15, „Yes, film them“): Enemies look around On -- a gunman with his back to him.
+name clip-lookaround-1
+map DESERT1.MAP
+seed 1
+duration 12
+cfg enemies_look_around 1
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+spawn 16777291 21700 rot 2 wield 8 item 29 24 team 1 stat PE 3
+provoke
+unaware
+at 0 idle
+clip 0 lookaround-1 150 60 16777291
+
+expect clip-done name=lookaround-1 pictures=150 written=1

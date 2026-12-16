@@ -6,6 +6,8 @@
 #include <time.h>
 
 #include <algorithm>
+#include <string>
+#include <vector>
 
 #include <SDL.h>
 
@@ -18,6 +20,7 @@
 #include "game/gamepad_ui.h"
 #include "game/critter.h"
 #include "game/cycle.h"
+#include "game/death_rewind.h"
 #include "game/display.h"
 #include "game/editor.h"
 #include "game/game.h"
@@ -31,6 +34,7 @@
 #include "game/map.h"
 #include "game/object.h"
 #include "game/options.h"
+#include "game/party.h"
 #include "game/perk.h"
 #include "game/pipboy.h"
 #include "game/proto.h"
@@ -184,6 +188,12 @@ static const int lsgrphs[LOAD_SAVE_FRM_COUNT] = {
 
 // 0x50595C
 static int slot_cursor = 0;
+// THE PLAYER'S OWN SLOTS (2026-12-16, his Build 7, 8 and 9): slots 1-5 belong to the automatic saves (Quick save,
+// Autosave 1-3, the quest autosave), so a save by hand there is overwritten by the next one. The Save screen opens on
+// the slot he last saved to by hand from 6 on, else the first empty one from 6 on, else slot 6; he can still move up.
+#define LSG_OWN_SLOT_FIRST 5
+static int lsg_last_own_slot = -1;
+
 
 // Private copies of the red Done/Cancel button art with the gamepad hint letter
 // (A / B) baked in, so GNW_button_refresh draws the letter as part of the button
@@ -391,6 +401,19 @@ static LoadSaveSlotData LSData[10];
 // 0x612800
 static int LSstatus[10];
 
+static int lsg_own_slot_pick()
+{
+    if (lsg_last_own_slot >= LSG_OWN_SLOT_FIRST && lsg_last_own_slot < 10) {
+        return lsg_last_own_slot;
+    }
+    for (int i = LSG_OWN_SLOT_FIRST; i < 10; i++) {
+        if (LSstatus[i] == SLOT_STATE_EMPTY) {
+            return i;
+        }
+    }
+    return LSG_OWN_SLOT_FIRST;
+}
+
 // 0x612828
 static unsigned char* thumbnail_image[2];
 
@@ -532,6 +555,417 @@ int SaveGameSlot(int slot, const char* description)
 }
 
 
+// --- A SLOT THAT STEAM CLOUD DELIVERED WHOLE, OR NOT (from Fallout 2 Realtime 53b6c61, 2026-12-14) -------------
+//
+// Steam Cloud syncs SAVEGAME between his PC and his Deck, and a slot is ~40 files. Steam commits an upload in lots
+// of 100 files at most, and another device that syncs between two lots gets a new SAVE.DAT with old maps: in
+// Fallout 2 that lost him a companion for good („Vic se ztratil“). Here such a slot did not even load when a
+// companion was missing from the old map (partyMemberLoad).
+//
+// Two answers, and a third in party.cc (every companion whole in SAVE.DAT):
+//  1. FEWER FILES CHANGE. Vanilla writes every map of the slot anew on every save, and Steam uploads anything with
+//     a new mtime. After a successful save an unchanged map gets its old file back (same bytes, same mtime), so a
+//     save is a handful of files: one lot (lsgKeepUnchangedMaps).
+//  2. A TORN SLOT IS SEEN. SAVE.DAT ends with a list of the slot's other files, each with its size and CRC-32 -- a
+//     trailer behind everything any loader reads, so an older build never sees it. Before a load the files are
+//     checked against it (lsgSlotIntegrity): Continue does not take a torn slot, the load screen asks first. A
+//     save written before this has no list and is taken as it is.
+#define LS_MANIFEST_TAG 0x52544D46 // 'RTMF'
+#define LS_MANIFEST_VERSION 1
+#define LS_MANIFEST_MAX_FILES 1024
+// A file this save wrote but cannot find any more: listed with a size no file has, so the slot reads torn.
+#define LS_MANIFEST_MISSING 0xFFFFFFFFu
+
+typedef struct LsManifestEntry {
+    std::string name;
+    unsigned int size;
+    unsigned int crc;
+} LsManifestEntry;
+
+// The slot's files written by this save, relative to its folder (filled by GameMap2Slot).
+static std::vector<std::string> gLsSlotFiles;
+
+// ⚠️ KEEP A FILE ONLY WHERE THE CLOUD HAS IT (review 2026-11-04). "The new bytes equal the old file" is not
+// enough: a slot loaded TORN holds the other device's stale maps, and keeping them (old mtime, never uploaded)
+// would leave that device torn for good. A file is kept only when the slot's previous SAVE.DAT -- SAVE.BAK while
+// this save runs -- lists it with exactly these bytes: then the previous save wrote it and it went up with that
+// save. Upper-cased names; read at the start of GameMap2Slot.
+static std::vector<LsManifestEntry> gLsOldManifest;
+
+static void lsgSlotDir(int slot, char* dest, size_t size)
+{
+    snprintf(dest, size, "%s\\%s\\%s%.2d\\", patches, "SAVEGAME", "SLOT", slot + 1);
+}
+
+static std::string lsgUpper(const std::string& s)
+{
+    std::string out = s;
+    for (char& c : out) {
+        c = (char)toupper((unsigned char)c);
+    }
+    return out;
+}
+
+// CRC-32, the same as zlib's (Fallout 1 carries no zlib): start from 0xFFFFFFFF, invert at the end.
+static unsigned int lsgCrc32(unsigned int crc, const unsigned char* buf, size_t length)
+{
+    static unsigned int table[256];
+    if (table[1] == 0) {
+        for (unsigned int i = 0; i < 256; i++) {
+            unsigned int c = i;
+            for (int k = 0; k < 8; k++) {
+                c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            }
+            table[i] = c;
+        }
+    }
+    for (size_t i = 0; i < length; i++) {
+        crc = table[(crc ^ buf[i]) & 0xFF] ^ (crc >> 8);
+    }
+    return crc;
+}
+
+static bool lsgFileCrc(const char* path, unsigned int* sizeOut, unsigned int* crcOut)
+{
+    FILE* f = compat_fopen(path, "rb");
+    if (f == NULL) {
+        return false;
+    }
+    unsigned int crc = 0xFFFFFFFFu;
+    unsigned int total = 0;
+    unsigned char buf[16384];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        crc = lsgCrc32(crc, buf, n);
+        total += (unsigned int)n;
+    }
+    fclose(f);
+    *sizeOut = total;
+    *crcOut = ~crc;
+    return true;
+}
+
+static bool lsgFilesEqual(const char* a, const char* b)
+{
+    FILE* fa = compat_fopen(a, "rb");
+    if (fa == NULL) {
+        return false;
+    }
+    FILE* fb = compat_fopen(b, "rb");
+    if (fb == NULL) {
+        fclose(fa);
+        return false;
+    }
+    bool equal = true;
+    unsigned char ba[8192];
+    unsigned char bb[8192];
+    while (equal) {
+        size_t na = fread(ba, 1, sizeof(ba), fa);
+        size_t nb = fread(bb, 1, sizeof(bb), fb);
+        if (na != nb || memcmp(ba, bb, na) != 0) {
+            equal = false;
+        } else if (na == 0) {
+            break;
+        }
+    }
+    fclose(fa);
+    fclose(fb);
+    return equal;
+}
+
+// `src` over `dst` in ONE step (review 2026-11-04: two renames left a moment with no file at all).
+static bool lsgReplaceFile(const char* src, const char* dst)
+{
+    return compat_replace_file(src, dst) == 0;
+}
+
+static unsigned int lsgGetU32(const unsigned char* p)
+{
+    return ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) | ((unsigned int)p[2] << 8) | (unsigned int)p[3];
+}
+
+static void lsgPutU32(std::vector<unsigned char>& out, unsigned int value)
+{
+    out.push_back((unsigned char)(value >> 24));
+    out.push_back((unsigned char)(value >> 16));
+    out.push_back((unsigned char)(value >> 8));
+    out.push_back((unsigned char)value);
+}
+
+// The list at the end of a SAVE.DAT (or SAVE.BAK). False when it has none, or it does not add up.
+static bool lsgReadManifest(const char* savePath, std::vector<LsManifestEntry>& out)
+{
+    out.clear();
+
+    FILE* f = compat_fopen(savePath, "rb");
+    if (f == NULL) {
+        return false;
+    }
+
+    std::vector<unsigned char> payload;
+    unsigned char footer[8];
+    bool read = fseek(f, -8, SEEK_END) == 0 && fread(footer, 1, 8, f) == 8 && lsgGetU32(footer + 4) == LS_MANIFEST_TAG;
+    if (read) {
+        unsigned int length = lsgGetU32(footer);
+        read = length >= 8 && length < 1024 * 1024 && fseek(f, -(long)(8 + length), SEEK_END) == 0;
+        if (read) {
+            payload.resize(length);
+            read = fread(payload.data(), 1, length, f) == length;
+        }
+    }
+    fclose(f);
+    if (!read || lsgGetU32(payload.data()) != LS_MANIFEST_VERSION) {
+        return false;
+    }
+
+    unsigned int count = lsgGetU32(payload.data() + 4);
+    if (count > LS_MANIFEST_MAX_FILES) {
+        return false;
+    }
+    size_t at = 8;
+    for (unsigned int i = 0; i < count; i++) {
+        if (at + 1 > payload.size()) {
+            out.clear();
+            return false;
+        }
+        size_t nameLen = payload[at];
+        if (nameLen == 0 || at + 1 + nameLen + 8 > payload.size()) {
+            out.clear();
+            return false;
+        }
+        LsManifestEntry entry;
+        entry.name.assign((const char*)payload.data() + at + 1, nameLen);
+        entry.size = lsgGetU32(payload.data() + at + 1 + nameLen);
+        entry.crc = lsgGetU32(payload.data() + at + 1 + nameLen + 4);
+        at += 1 + nameLen + 8;
+        out.push_back(entry);
+    }
+    return true;
+}
+
+// The previous save's list (SAVE.BAK), for the keep rule above.
+static void lsgLoadOldManifest(int slot)
+{
+    char dir[COMPAT_MAX_PATH];
+    lsgSlotDir(slot, dir, sizeof(dir));
+    char path[COMPAT_MAX_PATH];
+    snprintf(path, sizeof(path), "%s%s", dir, "SAVE.BAK");
+    lsgReadManifest(path, gLsOldManifest);
+    for (LsManifestEntry& entry : gLsOldManifest) {
+        entry.name = lsgUpper(entry.name);
+    }
+}
+
+// Does the previous save's list have `name` with exactly the bytes of `path`?
+static bool lsgOldManifestHas(const std::string& name, const char* path)
+{
+    std::string upper = lsgUpper(name);
+    for (const LsManifestEntry& entry : gLsOldManifest) {
+        if (entry.name == upper) {
+            unsigned int size;
+            unsigned int crc;
+            return lsgFileCrc(path, &size, &crc) && size == entry.size && crc == entry.crc;
+        }
+    }
+    return false;
+}
+
+// After a SUCCESSFUL save, before the .BAK files go: a map file whose new bytes equal its backup, where the
+// previous save listed that backup so, gets the backup back with its old mtime. Done only now because a failed
+// save's RestoreSave counts the .BAK files.
+static void lsgKeepUnchangedMaps(int slot)
+{
+    char dir[COMPAT_MAX_PATH];
+    lsgSlotDir(slot, dir, sizeof(dir));
+
+    int kept = 0;
+    int changed = 0;
+    int unlisted = 0;
+    for (const std::string& name : gLsSlotFiles) {
+        size_t len = name.size();
+        if (len < 5 || compat_stricmp(name.c_str() + len - 4, ".SAV") != 0) {
+            continue;
+        }
+
+        char sav[COMPAT_MAX_PATH];
+        char bak[COMPAT_MAX_PATH];
+        snprintf(sav, sizeof(sav), "%s%s", dir, name.c_str());
+        strmfe(bak, sav, "BAK");
+
+        if (!lsgFilesEqual(sav, bak)) {
+            changed++;
+            continue;
+        }
+        if (!lsgOldManifestHas(name, bak)) {
+            unlisted++; // same bytes, but not what the last save here wrote: the new file goes up
+            continue;
+        }
+        if (lsgReplaceFile(bak, sav)) {
+            kept++;
+        }
+    }
+
+    trace_event(TRACE_STATE, "save-keep-unchanged", "slot=%d kept=%d changed=%d unlisted=%d", slot + 1, kept, changed, unlisted);
+}
+
+// The list, appended to the slot's SAVE.DAT once every other file is final.
+static void lsgWriteSlotManifest(int slot)
+{
+    char dir[COMPAT_MAX_PATH];
+    lsgSlotDir(slot, dir, sizeof(dir));
+
+    std::vector<unsigned char> payload;
+    lsgPutU32(payload, LS_MANIFEST_VERSION);
+    size_t countAt = payload.size();
+    lsgPutU32(payload, 0);
+
+    unsigned int count = 0;
+    unsigned int missing = 0;
+    for (const std::string& name : gLsSlotFiles) {
+        if (count >= LS_MANIFEST_MAX_FILES || name.empty() || name.size() > 255) {
+            continue;
+        }
+        char path[COMPAT_MAX_PATH];
+        snprintf(path, sizeof(path), "%s%s", dir, name.c_str());
+        unsigned int size;
+        unsigned int crc;
+        if (!lsgFileCrc(path, &size, &crc)) {
+            // This save wrote it and it is gone: listed as no file can be, so the slot never reads whole.
+            size = LS_MANIFEST_MISSING;
+            crc = LS_MANIFEST_MISSING;
+            missing++;
+        }
+        payload.push_back((unsigned char)name.size());
+        payload.insert(payload.end(), name.begin(), name.end());
+        lsgPutU32(payload, size);
+        lsgPutU32(payload, crc);
+        count++;
+    }
+    payload[countAt] = (unsigned char)(count >> 24);
+    payload[countAt + 1] = (unsigned char)(count >> 16);
+    payload[countAt + 2] = (unsigned char)(count >> 8);
+    payload[countAt + 3] = (unsigned char)count;
+
+    std::vector<unsigned char> footer;
+    lsgPutU32(footer, (unsigned int)payload.size());
+    lsgPutU32(footer, LS_MANIFEST_TAG);
+
+    char savePath[COMPAT_MAX_PATH];
+    snprintf(savePath, sizeof(savePath), "%s%s", dir, "SAVE.DAT");
+    FILE* f = compat_fopen(savePath, "ab");
+    if (f == NULL) {
+        trace_event(TRACE_WARN, "save-manifest", "slot=%d error=open", slot + 1);
+        return;
+    }
+    bool ok = fwrite(payload.data(), 1, payload.size(), f) == payload.size()
+        && fwrite(footer.data(), 1, footer.size(), f) == footer.size();
+    fclose(f);
+    trace_event(ok && missing == 0 ? TRACE_STATE : TRACE_WARN, "save-manifest", "slot=%d files=%u missing=%u ok=%d",
+        slot + 1, count, missing, ok ? 1 : 0);
+}
+
+enum {
+    LS_SLOT_TORN = -1,
+    LS_SLOT_UNKNOWN = 0, // no list (an older save, or the list itself unreadable): taken as it is
+    LS_SLOT_WHOLE = 1,
+};
+
+// Is every file the slot's SAVE.DAT lists there, as it was written? `bad` gets the first one that is not.
+static int lsgSlotIntegrity(int slot, char* bad, size_t badSize, int* badCount, int* fileCount)
+{
+    if (bad != NULL && badSize > 0) {
+        bad[0] = '\0';
+    }
+    *badCount = 0;
+    *fileCount = 0;
+
+    char dir[COMPAT_MAX_PATH];
+    lsgSlotDir(slot, dir, sizeof(dir));
+    char savePath[COMPAT_MAX_PATH];
+    snprintf(savePath, sizeof(savePath), "%s%s", dir, "SAVE.DAT");
+
+    std::vector<LsManifestEntry> entries;
+    if (!lsgReadManifest(savePath, entries)) {
+        return LS_SLOT_UNKNOWN;
+    }
+
+    for (const LsManifestEntry& entry : entries) {
+        char path[COMPAT_MAX_PATH];
+        snprintf(path, sizeof(path), "%s%s", dir, entry.name.c_str());
+        unsigned int size = 0;
+        unsigned int crc = 0;
+        bool same = lsgFileCrc(path, &size, &crc) && size == entry.size && crc == entry.crc;
+        (*fileCount)++;
+        if (!same) {
+            if (*badCount == 0 && bad != NULL && badSize > 0) {
+                snprintf(bad, badSize, "%s", entry.name.c_str());
+            }
+            (*badCount)++;
+        }
+    }
+
+    return *badCount > 0 ? LS_SLOT_TORN : LS_SLOT_WHOLE;
+}
+
+// The check with its trace line; LS_SLOT_*.
+static int lsgCheckSlot(int slot, const char* why)
+{
+    char bad[COMPAT_MAX_PATH];
+    int badCount;
+    int fileCount;
+    int rc = lsgSlotIntegrity(slot, bad, sizeof(bad), &badCount, &fileCount);
+    trace_event(rc == LS_SLOT_TORN ? TRACE_WARN : TRACE_STATE, "slot-check", "slot=%d why=%s result=%s files=%d bad=%d first=%s",
+        slot + 1, why, rc == LS_SLOT_TORN ? "torn" : (rc == LS_SLOT_WHOLE ? "whole" : "unknown"), fileCount, badCount,
+        bad[0] != '\0' ? bad : "-");
+    return rc;
+}
+
+// "Load it anyway?" for a torn slot -- or, from Continue, "load <that one> instead?". True = yes. Terse, like
+// every line the game adds. Shown over a running game too (F7), so the world stops and the pointer shows, as
+// for the quit box (game_quit_with_confirm).
+static bool lsgAskLoadTorn(const char* insteadDescription, bool insteadChecked)
+{
+    bool isoWasEnabled = map_disable_bk_processes();
+    bool gameMouseWasVisible = isoWasEnabled && gmouse_3d_is_on();
+    if (gameMouseWasVisible) {
+        gmouse_3d_off();
+    }
+    bool cursorWasHidden = mouse_hidden();
+    if (cursorWasHidden) {
+        mouse_show();
+    }
+    int oldCursor = gmouse_get_cursor();
+    gmouse_set_cursor(MOUSE_CURSOR_ARROW);
+
+    char line[96];
+    if (insteadDescription != NULL) {
+        snprintf(line, sizeof(line), insteadChecked ? "Load the last whole one, %s?" : "Load an older one, %s?",
+            insteadDescription[0] != '\0' ? insteadDescription : "no name");
+    } else {
+        snprintf(line, sizeof(line), "%s", "Load it anyway?");
+    }
+    const char* body[] = {
+        "Steam Cloud has not copied it all.",
+        line,
+    };
+    gsound_play_sfx_file("iisxxxx1");
+    bool yes = dialog_out("Save not complete.", body, 2, 169, 116, colorTable[32328], NULL, colorTable[32328],
+                   DIALOG_BOX_LARGE | DIALOG_BOX_YES_NO)
+        != 0;
+
+    gmouse_set_cursor(oldCursor);
+    if (cursorWasHidden) {
+        mouse_hide();
+    }
+    if (gameMouseWasVisible) {
+        gmouse_3d_on();
+    }
+    if (isoWasEnabled) {
+        map_enable_bk_processes();
+    }
+    return yes;
+}
+
 // CE: headless "resume the most recent save" -- the read counterpart of SaveGameSlot, written for
 // the main menu's CONTINUE button. Picks the newest occupied slot and loads it with no load screen
 // in between.
@@ -562,6 +996,7 @@ int LoadGameNewest()
     // The vanilla field is left alone because the load screen displays it and old saves carry it.
     int best = -1;
     long long bestTime = 0;
+    long long slotTimes[10] = { 0 };
     for (int index = 0; index < 10; index++) {
         // Only OCCUPIED: an empty, corrupt or older-version slot is not something to resume into,
         // and silently loading a different slot than "the newest" would be worse than refusing.
@@ -581,6 +1016,7 @@ int LoadGameNewest()
         if (mtime == 0) {
             continue; // cannot be stat-ed -- do not let an unknown age win by accident
         }
+        slotTimes[index] = mtime;
         if (best == -1 || mtime > bestTime) {
             best = index;
             bestTime = mtime;
@@ -595,6 +1031,45 @@ int LoadGameNewest()
 
     if (best == -1) {
         return 0;
+    }
+
+    // Not a slot Steam Cloud delivered only in part (see LS_MANIFEST_TAG). The newest torn: say so,
+    // and offer the newest checked-whole one by name -- else the newest one with no list to check, said as
+    // much -- or, when there is none, this one anyway. No = back to the menu, so the other device can finish its
+    // upload first. Newest first, so the search stops at the first that will do.
+    if (lsgCheckSlot(best, "continue") == LS_SLOT_TORN) {
+        int order[10];
+        int orderCount = 0;
+        for (int index = 0; index < 10; index++) {
+            if (index != best && slotTimes[index] != 0) {
+                order[orderCount++] = index;
+            }
+        }
+        std::sort(order, order + orderCount, [&](int a, int b) { return slotTimes[a] > slotTimes[b]; });
+
+        int older = -1;
+        int unchecked = -1;
+        for (int i = 0; i < orderCount && older == -1; i++) {
+            int rc = lsgCheckSlot(order[i], "continue-older");
+            if (rc == LS_SLOT_WHOLE) {
+                older = order[i];
+            } else if (rc == LS_SLOT_UNKNOWN && unchecked == -1) {
+                unchecked = order[i];
+            }
+        }
+        bool olderChecked = older != -1;
+        if (older == -1) {
+            older = unchecked;
+        }
+
+        if (!lsgAskLoadTorn(older != -1 ? LSData[older].description : NULL, olderChecked)) {
+            trace_event(TRACE_FLOW, "continue-torn", "slot=%d older=%d choice=menu", best + 1, older + 1);
+            return 0;
+        }
+        trace_event(TRACE_FLOW, "continue-torn", "slot=%d older=%d choice=%s", best + 1, older + 1, older != -1 ? "older" : "anyway");
+        if (older != -1) {
+            best = older;
+        }
     }
 
     slot_cursor = best;
@@ -639,6 +1114,7 @@ int LoadGameSlot(int slot)
     }
 
     slot_cursor = slot;
+    lsgCheckSlot(slot_cursor, "slot"); // traced only: the tests load what they are told to
     int rc = LoadSlot(slot_cursor);
     gmouse_set_cursor(MOUSE_CURSOR_ARROW);
     return rc;
@@ -823,6 +1299,12 @@ int SaveGame(int mode)
         LSGameEnd(0);
 
         return -1;
+    }
+
+    if (mode == LOAD_SAVE_MODE_NORMAL) {
+        slot_cursor = lsg_own_slot_pick();
+        trace_event(TRACE_FLOW, "save-own-slot", "slot=%d state=%d last=%d", slot_cursor + 1, LSstatus[slot_cursor],
+            lsg_last_own_slot + 1);
     }
 
     switch (LSstatus[slot_cursor]) {
@@ -1105,6 +1587,9 @@ int SaveGame(int mode)
         }
 
         if (rc == 1) {
+            if (mode == LOAD_SAVE_MODE_NORMAL && slot_cursor >= LSG_OWN_SLOT_FIRST) {
+                lsg_last_own_slot = slot_cursor;
+            }
             int v50 = GetComment(slot_cursor);
             if (v50 == -1) {
                 gmouse_set_cursor(MOUSE_CURSOR_ARROW);
@@ -1274,6 +1759,11 @@ int LoadGame(int mode)
     }
 
     if (mode == LOAD_SAVE_MODE_QUICK && quick_done) {
+        // The quick load asks first about a slot Steam Cloud has not delivered whole.
+        if (lsgCheckSlot(slot_cursor, "quick") == LS_SLOT_TORN && !lsgAskLoadTorn(NULL, false)) {
+            return 0;
+        }
+
         int quickSaveWindowX = (screenGetWidth() - LS_WINDOW_WIDTH) / 2;
         int quickSaveWindowY = (screenGetHeight() - LS_WINDOW_HEIGHT) / 2;
         int window = win_add(quickSaveWindowX,
@@ -1652,6 +2142,11 @@ int LoadGame(int mode)
                 rc = -1;
                 break;
             default:
+                // A slot Steam Cloud has not delivered whole is loaded only when he says so.
+                if (lsgCheckSlot(slot_cursor, "screen") == LS_SLOT_TORN && !lsgAskLoadTorn(NULL, false)) {
+                    rc = -1;
+                    break;
+                }
                 if (LoadSlot(slot_cursor) == -1) {
                     gmouse_set_cursor(MOUSE_CURSOR_ARROW);
                     gsound_play_sfx_file("iisxxxx1");
@@ -2075,8 +2570,14 @@ static int SaveSlotBody()
 
     db_fclose(flptr);
 
+    // The save is good: unchanged maps get their old files back, then SAVE.DAT gets the list of what the slot
+    // holds (see LS_MANIFEST_TAG). Both before the .BAK files are erased.
+    lsgKeepUnchangedMaps(slot_cursor);
+    lsgWriteSlotManifest(slot_cursor);
+
     snprintf(gmpath, sizeof(gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", slot_cursor + 1);
     MapDirErase(gmpath, "BAK");
+    death_rewind_checkpoint(slot_cursor, "save");
 
     lsgmesg.num = 140;
     if (message_search(&lsgame_msgfl, &lsgmesg)) {
@@ -2206,6 +2707,7 @@ static int LoadSlot(int slot)
 
     loadingGame = 0;
     ls_just_loaded = true; // suppress the immediate location-change autosave in the main loop
+    death_rewind_checkpoint(slot, "load"); // the tape of a tenth death starts here
     ls_load_serial += 1;
 
     return 0;
@@ -2707,6 +3209,18 @@ static int GetComment(int a1)
     } else {
         memset(description, '\0', LOAD_SAVE_DESCRIPTION_LENGTH);
     }
+    // CE (2026-12-16): an empty slot, or one saved with no words, starts with the place's name, so a pad player need
+    // not type (A keeps it).
+    if (description[0] == '\0') {
+        // The town's short name, as the info box beside the list writes it ("Junktown").
+        int mapIndex = map_get_index_number();
+        const char* place = mapIndex >= 0 && mapIndex < MAP_COUNT ? map_get_short_name(mapIndex) : NULL;
+        if (place != NULL) {
+            strncpy(description, place, LOAD_SAVE_DESCRIPTION_LENGTH - 1);
+            description[LOAD_SAVE_DESCRIPTION_LENGTH - 1] = '\0';
+        }
+    }
+    trace_event(TRACE_FLOW, "save-comment", "slot=%d text=%s", a1 + 1, description);
 
     int rc;
 
@@ -2900,6 +3414,13 @@ static int PrepLoad(DB_FILE* stream)
 // 0x471474
 static int EndLoad(DB_FILE* stream)
 {
+    // A companion neither the map nor the copy in SAVE.DAT has (a save from before the copy): the load fails, as
+    // partyMemberLoad always made it fail. Dropping him without a word is how Fallout 2 lost one.
+    if (partyMemberLoadUnresolved() > 0) {
+        trace_event(TRACE_ERR, "party-load-unresolved", "n=%d", partyMemberLoadUnresolved());
+        return -1;
+    }
+
     PlayCityMapMusic();
     critter_pc_set_name(LSData[slot_cursor].characterName);
     intface_redraw();
@@ -2917,6 +3438,11 @@ static int GameMap2Slot(DB_FILE* stream)
     if (partyMemberPrepSave() == -1) {
         return -1;
     }
+
+    // What this save writes into the slot, for the list at the end of SAVE.DAT (lsgWriteSlotManifest), and what the
+    // last save here listed (SAVE.BAK by now), for what may be kept as it is.
+    gLsSlotFiles.clear();
+    lsgLoadOldManifest(slot_cursor);
 
     if (map_save_in_game(false) == -1) {
         return -1;
@@ -2965,11 +3491,13 @@ static int GameMap2Slot(DB_FILE* stream)
             db_free_file_list(&fileNameList, NULL);
             return -1;
         }
+        gLsSlotFiles.push_back(string);
     }
 
     db_free_file_list(&fileNameList, NULL);
 
     strmfe(str0, "AUTOMAP.DB", "SAV");
+    gLsSlotFiles.push_back(str0);
     snprintf(str1, sizeof(str1), "%s\\%s%.2d\\%s", "SAVEGAME", "SLOT", slot_cursor + 1, str0);
     snprintf(str0, sizeof(str0), "%s\\%s", "MAPS", "AUTOMAP.DB");
 
@@ -3251,9 +3779,13 @@ static int SaveBackup()
 
     strmfe(str1, str0, "BAK");
 
-    DB_FILE* stream1 = db_fopen(str0, "rb");
+    // Vanilla asks db_fopen for this path, which puts the data folder in front of it a second time: it never finds
+    // SAVE.DAT, so no save ever had a backup, and one that failed half way took the slot's old save with it
+    // (RestoreSave). Asked for where it is (2026-12-14). A SAVE.BAK left by a crash would refuse the rename.
+    FILE* stream1 = compat_fopen(str0, "rb");
     if (stream1 != NULL) {
-        db_fclose(stream1);
+        fclose(stream1);
+        compat_remove(str1);
         if (compat_rename(str0, str1) != 0) {
             return -1;
         }

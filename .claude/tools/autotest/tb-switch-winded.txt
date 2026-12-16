@@ -1,0 +1,46 @@
+# OUT OF BREATH WHEN THE COMBAT MODE CHANGES (found in the Fallout 2 fork 2026-12-14). A realtime fight's empty pool stops
+# him (rt_move_blocked) until it is back, and only the realtime half lets that go. Chosen in the fight, Turn-based waits
+# for its end -- and a fight ended from outside (a map left, END COMBAT) hands over on the next frame, still out of
+# breath: in Turn-based he could never walk again, and the dodge was refused as winded. The switch lets it go.
+# A knife raider, hostile; X held with the stick runs the pool dry; START / X / B in that stop, then a scripted map
+# change ends the fight (`mapgo`, a script's load_map). On the new map, in Turn-based: the stick walks him, B dodges.
+# ⚠️ X writes fallout.cfg (realtime_combat 0): a runner that puts the cfg back, as for tb-pause-switch.
+name tb-switch-winded
+map DESERT1.MAP
+seed 1
+duration 18
+dude tile 20100 rot 2
+dude stat AG 5
+dude hp 900
+
+spawn 16777291 23300 rot 5 wield 4 hostile hp 400
+
+# a run until the pool is dry, and the pause menu in the stop that follows
+pad 1500 X 1
+axis 1520 LX 32767
+axis 3000 LX -32767
+axis 4300 LX 32767
+pad 5180 X 0
+open 5300 options
+tap +700 X
+tap +800 B
+mapgo +120 DESERT2.MAP
+axis +60 LX 0
+note +2500 on-the-new-map
+axis +200 LX 32767
+axis +1500 LX 0
+axis +500 LX -32767
+tap +60 B
+axis +600 LX 0
+note +1000 end
+
+expect autotest\] start combat=rt
+expect \[ACTION/move-blocked\]
+expect \[FLOW/pause-combat\] value=turn-based by=pause-x
+expect autotest\] mapgo t=\d+ map=DESERT2\.MAP .*rc=0
+expect \[FLOW/combat-switch\] to=turn-based
+expect \[ACTION/move-unblocked\] .*why=mode-switch
+expect \[ACTION/dodge\] n=\d ang=180 .*cost=0
+expect \[ACTION/dodge-end\] n=\d why=done
+expect-not \[ACTION/dodge-refused\]
+expect-not \[COMBAT/tb-begin\]

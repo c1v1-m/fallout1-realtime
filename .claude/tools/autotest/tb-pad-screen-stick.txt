@@ -1,0 +1,66 @@
+# TURN-BASED: A STICK STILL PUSHED AS A SCREEN CLOSES IS NO WALK (MODS "Combat" Turn-based, D6; from Fallout 2's review
+# 2026-11-30). The inventory and the pause menu move their highlight with the left stick, inside their own loops, where
+# his turn's pump (and with it the stick's wheel-and-screen rule) does not run: closed with the stick still down, the
+# push walked him on the next frame, every hex paid. Each such screen bumps the input epoch on its way out, and the
+# stick now has to come back to the middle first, as after a wheel. A knife raider spawned hostile far south opens an
+# original fight. AG 6 = 8 AP.
+#   turn 1: BACK opens the inventory (4 AP, the original's price), the stick moves its list, BACK closes it with the
+#           stick still down -- he stays: the turn ends with the 4 the inventory left
+#   turn 2: START opens the pause menu (free), the stick moves its highlight, START closes it with the stick down -- he
+#           stays: the turn ends with all 8
+#   turn 3: a fresh push walks him (the stick is not dead), north, away from the raider who has come up by then
+name tb-pad-screen-stick
+map DESERT1.MAP
+seed 1
+duration 50
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude item 40 3
+dude item 29 24
+
+spawn 16777291 24500 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 inventory
+tap +200 BACK
+axis +1200 LY 32000
+screen +500
+tap +300 BACK
+axis +700 LY 0
+wait +600 ready 8000
+note +300 end-turn-1
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+
+wait +0 turn 30000
+note +100 pause-menu
+tap +200 START
+axis +1200 LY 32000
+screen +600
+tap +300 START
+axis +700 LY 0
+wait +600 ready 8000
+note +300 end-turn-2
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+
+wait +0 turn 30000
+# up, away from the raider: by now he stands next to him on the south side
+note +100 fresh-push
+axis +300 LY -32000
+axis +700 LY 0
+wait +600 ready 8000
+note +1000 end
+
+expect autotest\] start combat=tb
+expect autotest\] modal win=.*inv=1
+expect \[STATE/tb-ap\] ap=4 free=0 turn=DUDE
+expect autotest\] modal win=.*options=1
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=4
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=8
+expect-count 1 \[INPUT/tb-pad\] stick -> walk
+expect \[ACTION/tb-step\]
+expect-not WARN/autotest\] wait-timeout

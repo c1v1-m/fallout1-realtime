@@ -1,0 +1,27 @@
+# MODS film (2026-12-15, his „udělej filmy i pro ostatní řádky“): Blast ring Off -- he aims his grenade, throws.
+name clip-blastring-0
+map DESERT1.MAP
+seed 1
+duration 9
+cfg tactical_ai 0
+cfg blast_ring 0
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+dude stat ST 8
+dude stat PE 10
+dude skill throwing 150
+dude wield 25
+dude item 25 2
+spawn 16777291 20700 rot 5 wield 8 item 29 24 hostile
+clip 0 blastring-0 100 60 16777291
+axis 400 LT 32767
+axis 2400 RT 32767
+axis 2550 RT -32768
+axis 3200 LT -32768
+axis 4000 LT 32767
+axis 6000 RT 32767
+axis 6150 RT -32768
+axis 6800 LT -32768
+
+expect clip-done name=blastring-0 pictures=100 written=1

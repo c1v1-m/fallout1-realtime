@@ -1,0 +1,49 @@
+# MODS film (2026-12-15, his „udělej filmy i pro ostatní řádky“): Combat Turn-based -- he shoots, ends his turn, the knifer takes his.
+name clip-combat-0
+map DESERT1.MAP
+seed 1
+duration 20
+cfg realtime_combat 0
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+dude skill small_guns 150
+dude stat PE 8
+dude wield 8
+dude item 29 60
+spawn 16777291 20900 rot 5 wield 4 hostile hp 300
+clip 0 combat-0 100 60 16777291
+wait +0 turn 30000
+axis +200 LT 32767
+axis +300 RT 32767
+axis +150 RT -32768
+wait +100 ready 8000
+axis +100 LT -32768
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 turn 30000
+axis +200 LT 32767
+axis +300 RT 32767
+axis +150 RT -32768
+wait +100 ready 8000
+axis +100 LT -32768
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 turn 30000
+axis +200 LT 32767
+axis +300 RT 32767
+axis +150 RT -32768
+wait +100 ready 8000
+axis +100 LT -32768
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 turn 30000
+axis +200 LT 32767
+axis +300 RT 32767
+axis +150 RT -32768
+wait +100 ready 8000
+axis +100 LT -32768
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+
+expect clip-done name=combat-0 pictures=100 written=1

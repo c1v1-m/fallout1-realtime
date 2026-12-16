@@ -1,0 +1,12 @@
+# Without the Awareness perk the companions' rows never show (2026-12-16).
+name party-hp-noperk
+map DESERT1.MAP
+seed 1
+duration 8
+dude tile 20300 rot 2
+dude hp 400
+spawn 16777292 20304 rot 2 hp 9 party
+spawn 16777291 20700 rot 2 hp 20 party team 0
+spawn 16777291 25300 rot 5 hostile
+expect-not party-hp-rows\] rows=[1-9]
+expect autotest\] party pid=16777292

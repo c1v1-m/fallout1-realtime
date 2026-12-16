@@ -1,0 +1,12 @@
+# The old half of a torn slot: Shady Sands with Ian not yet a companion, its map file put aside. Then save-party-torn.
+name save-party-old
+map SHADYW.MAP
+mapscript on
+seed 1
+duration 5
+pad 1000 START 1
+pad 2100 START 0
+copyfile 3500 SAVEGAME\SLOT01\SHADYW.SAV SAVEGAME\SHADYW.OLD
+
+expect save-manifest\] slot=1 .*missing=0 ok=1
+expect copyfile .*bytes=[1-9]

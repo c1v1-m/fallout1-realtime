@@ -1,0 +1,27 @@
+# MODS films for every row that can show one (2026-12-15, his „udělej filmy i pro ostatní řádky“): MODS opens on
+# Travel speed, whose film pops up at once; UP onto Combat, its film; UP again (the list wraps) onto Internal
+# resolution, which has none. `screen` = the presented frame.
+name screen-mods-clip2
+map DESERT1.MAP
+seed 1
+duration 14
+dude tile 20100 rot 2
+
+open 1000 options
+tap 2200 DOWN
+tap 2700 DOWN
+tap 3200 A
+tap 4600 X
+screen 5600
+tap 6000 UP
+screen 7000
+tap 7400 UP
+screen 8400
+tap 9000 B
+tap 10200 B
+tap 11400 B
+note 13000 the world should be back
+
+expect \[FLOW/mods-clip\] key=travel-
+expect \[FLOW/mods-clip\] key=combat-1
+expect \[FLOW/autotest\] end why=time .* modal=-1

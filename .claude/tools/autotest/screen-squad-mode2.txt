@@ -1,0 +1,47 @@
+# THE SQUAD COMMAND MODE, SHOTS (F2 port 2026-12-16): GO on free ground, who (RB), the cursor on the dude (HEAL ME), LB
+# back to All, the cursor on Ian (EQUIP), his wheel, the close.
+name screen-squad-mode2
+map DESERT1.MAP
+seed 1
+duration 12
+dude tile 20100 rot 2
+dude hp 400
+dude curhp 200
+
+spawn 16777292 19904 rot 5 wield 8 item 29 3 item 40 2 item 1 1 party
+spawn 16777291 20302 rot 4 wield 4 party team 0
+
+axis 600 LT 32767
+tap 800 A
+axis 1100 LT -32768
+screen 2600
+tap 3000 RB
+screen 3400
+axis 3800 RX -12535
+axis 3800 RY -15146
+axis 4159 RX 0
+axis 4159 RY 0
+screen 4600
+tap 5000 LB
+screen 5400
+axis 5800 RX -19548
+axis 5800 RY 2094
+axis 6336 RX 0
+axis 6336 RY 0
+screen 6800
+tap 7200 A
+screen 7700
+axis 7900 RX -28377
+axis 7900 RY 16383
+screen 8150
+axis 8180 RX 0
+axis 8180 RY 0
+tap 8200 B
+tap 8800 B
+screen 9400
+note 11500 end
+
+expect \[FLOW/squad-mode\] open why=lt\+a slow=1\.50
+expect \[FLOW/squad-mode\] freeze after=1\.5\d
+expect \[FLOW/world-hold\] on why=squad
+expect \[INPUT/squad-who\] who=\w+ id=\d+ pid=167772(91|92) index=0 of=2

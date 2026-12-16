@@ -1,0 +1,14 @@
+# MODS film (2026-12-15, his „udělej filmy i pro ostatní řádky“): Reload animation On -- the raider's gun starts empty.
+name clip-reload-1
+map DESERT1.MAP
+seed 1
+duration 9
+cfg reload_anim 1
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+spawn 16777291 20900 rot 5 wield 8 empty item 29 24 hostile
+at 0 idle
+clip 0 reload-1 100 60 16777291
+
+expect clip-done name=reload-1 pictures=100 written=1

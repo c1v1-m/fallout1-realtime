@@ -1,0 +1,43 @@
+# THE SQUAD COMMAND MODE (F2 port 2026-12-16): LT + A opens it four times; B closes; X hold fire for All (the mode stays),
+# RB steps who, D-pad Down = FOLLOW for one, Y = no healing.
+name squad-mode-pad
+map DESERT1.MAP
+seed 1
+duration 14
+dude tile 20100 rot 2
+dude hp 400
+dude curhp 200
+
+spawn 16777292 19904 rot 5 wield 8 item 29 3 item 40 2 party
+spawn 16777291 20300 rot 4 wield 4 party team 0
+
+axis 500 LT 32767
+tap 700 A
+tap 1500 B
+axis 1800 LT -32768
+axis 2500 LT 32767
+tap 2700 A
+tap 4600 X
+tap 4900 B
+axis 5200 LT -32768
+axis 5500 LT 32767
+tap 5700 A
+tap 6100 RB
+tap 6400 RB
+tap 6800 DOWN
+tap 7100 B
+axis 7400 LT -32768
+axis 8000 LT 32767
+tap 8200 A
+tap 10100 Y
+tap 10400 B
+axis 10700 LT -32768
+note 12500 end
+
+expect-count 4 \[FLOW/squad-mode\] open why=lt\+a slow=1\.50
+expect-count 4 \[FLOW/squad-mode\] close why=b slowed=
+expect \[ACTION/squad-order\] order=hold-fire target=- companions=2 skipped=0 why=ok speaker=\d+ t=[\d.]+ who=all
+expect-count 2 \[INPUT/squad-who\] who=\w+ id=\d+ pid=167772(91|92) index=[01] of=2
+expect \[INPUT/squad-dpad\] dir=down order=follow who=\d+ ok=1
+expect \[ACTION/squad-order\] order=no-healing
+expect-not load-handler-failed

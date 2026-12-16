@@ -1,0 +1,40 @@
+# A KNOCKDOWN MID-DODGE TAKES THE BODY (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): the i-frames make every
+# hit in the slide a miss, but a knockdown can still come from elsewhere (a script's, the test's) -- the fall then owns
+# him (the reaction layer takes the body), the dodge ends why=taken and its i-frames with it, he falls, lies his dwell
+# and gets up; the next dodge works as ever. A knife raider far off makes it a fight. The knockdown is the test one
+# (`sethp ... knock`: what a knockdown hit's commit does to its defender, no damage), 0.08 s into the slide.
+# `screen` = the presented frame:   1 falling (where the dodge left him)   2 lying   3 up again, after the second dodge
+# (A press while the stand-up plays is refused, why=down. Fallout 1's stand-up is slower than Fallout 2's: he lands at
+# ~3.5 s, lies his dwell, and the stand-up art runs to its 2 s cap -- on his feet at ~7.7 s, so the second dodge is at 8.)
+name dodge-knocked
+map DESERT1.MAP
+seed 1
+duration 10.5
+dude tile 20100 rot 2
+dude stat AG 8
+dude hp 300
+
+spawn 16777291 23300 rot 5 wield 4 hostile
+
+axis 2000 LX 32767
+tap +60 B
+axis +100 LX 0
+sethp 16777216 100 2.15 knock
+screen 2250
+screen 3000
+# up again: dodge left
+axis 8000 LX -32767
+tap +60 B
+axis +100 LX 0
+screen +600
+note +1000 end
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 ang=0 .*cost=2
+expect \[FLOW/test-knockdown\] id=18000
+expect \[ACTION/dodge-end\] n=1 why=taken
+expect \[COMBAT/react\] pid=16777216 id=18000 none->falling
+expect \[COMBAT/react\] pid=16777216 id=18000 standing->none
+expect \[ACTION/dodge\] n=2 ang=180 .*cost=2
+expect \[ACTION/dodge-end\] n=2 why=done moved=2\.00
+expect-not \[WARN/

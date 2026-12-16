@@ -1,0 +1,18 @@
+# The quest line (2026-12-15, his „Yes, all five“): Vault 13's water thief quest (gvar 188) appears, then is crossed off;
+# the message window says "Quest: ..." and then "Done: ...". Its value at the start is learned silently.
+name quest-line
+map DESERT1.MAP
+seed 1
+duration 7
+gvar 188 0
+cfg quest_line 1
+dude tile 20100 rot 2
+setgvar 2000 188 1
+setgvar 4000 188 2
+shot 5000
+
+expect quest-line\] location=0 quest=4 0->1
+expect quest-line\] location=0 quest=4 1->2
+expect msg\] Quest:
+expect msg\] Done:
+expect-count 2 quest-line\]

@@ -19,8 +19,17 @@ int partyMemberSyncPosition();
 int partyMemberRestingHeal(int a1);
 Object* partyMemberFindObjFromPid(int pid);
 bool isPartyMember(Object* object);
+// The party members other than the dude, into out[] (at most max). Returns how many (squad orders, combat_rt.cc).
+int partyMemberObjects(Object** out, int max);
 int getPartyMemberCount();
+// The companions (the dude left out), at most `max`; returns how many.
+int partyMemberCompanions(Object** out, int max);
 int partyMemberPrepItemSaveAll();
+
+// Every companion, whole, in SAVE.DAT; one the loaded map lacks is put back (party.cc).
+int partyMemberBackupWrite(DB_FILE* stream);
+int partyMemberBackupRead(DB_FILE* stream, int length);
+int partyMemberLoadUnresolved();
 
 } // namespace fallout
 

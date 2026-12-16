@@ -1,8 +1,8 @@
 # The MODS row "Blast ring" (from Fallout 2 Realtime 2026-11-08): the pause menu, PREFERENCES, X for MODS, then up
 # onto Combat (row 0; MODS opens on Travel speed under it since 2026-11-26) and three rows from the top (the list
 # wraps) onto it. Shot on Awareness (the default), LB, shot Off, RB back to Awareness, B out of all three.
-# 26 rows at 480 lines: the window is 428 of its 430 px, pitch 12 (the lineH + 2 floor). Every row must still fit,
-# the help band below them. A 27th row would grow the window past 430.
+# 29 rows at 480 lines: pitch 12 (the lineH + 2 floor), the window past its 430 at 464. Every row must still fit, the
+# help band below them. A 31st row would not: 488 high.
 name screen-mods-blast
 map DESERT1.MAP
 seed 1
@@ -33,4 +33,7 @@ tap 12200 B
 tap 13400 B
 note 15000 the world should be back
 
+expect \[FLOW/mods-row\] row=Blast ring value=Off
+expect \[FLOW/mods-row\] row=Blast ring value=Awareness
+expect-count 2 \[FLOW/mods-row\]
 expect \[FLOW/autotest\] end why=time .* modal=-1

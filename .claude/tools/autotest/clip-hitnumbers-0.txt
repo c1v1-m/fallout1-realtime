@@ -1,0 +1,18 @@
+# MODS film (2026-12-15, his „udělej filmy i pro ostatní řádky“): Hit numbers Off.
+name clip-hitnumbers-0
+map DESERT1.MAP
+seed 1
+duration 9
+cfg hit_numbers 0
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+dude skill small_guns 150
+dude stat PE 8
+dude wield 8
+dude item 29 60
+spawn 16777291 21700 rot 5 wield 4 hostile hp 300
+at 0 fight
+clip 1200 hitnumbers-0 100 60 16777291
+
+expect clip-done name=hitnumbers-0 pictures=100 written=1

@@ -1,0 +1,13 @@
+# RTSQ read back (after squad-save, same folder).
+name squad-load
+map DESERT1.MAP
+loadslot 1
+seed 1
+duration 6
+
+note 500 loaded
+note 5500 end
+
+expect \[FLOW/autotest\] loadslot 1 rc=0
+expect \[STATE/squad-load\] saved=1 holdFire=1 weapons=1 distances=1
+expect-not load-handler-failed

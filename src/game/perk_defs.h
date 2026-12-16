@@ -68,8 +68,13 @@ typedef enum Perk {
     PERK_WEAPON_KNOCKBACK,
     PERK_POWERED_ARMOR,
     PERK_COMBAT_ARMOR,
+    PERK_PERFECT_DODGE, // ours (2026-12-14): a dodge at the last moment slows time and gives its AP back
     PERK_COUNT,
 } Perk;
+
+// The original's perks: all a save's perk table holds. Our own rank rides in combat_rt's chunk, so old
+// saves still load and an old build still reads new ones.
+#define PERK_VANILLA_COUNT PERK_PERFECT_DODGE
 
 } // namespace fallout
 

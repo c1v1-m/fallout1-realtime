@@ -13,6 +13,7 @@
 #include "game/game_trace.h"
 #include "game/gsound.h"
 #include "game/intface.h"
+#include "game/interact_prompt.h"
 #include "game/item.h"
 #include "game/map.h"
 #include "game/message.h"
@@ -1340,6 +1341,12 @@ int obj_use_door(Object* a1, Object* a2, int a3)
 
     trace_event(TRACE_FLOW, "door-use", "pid=%d sid=%d hasScript=%d overrides=%d byDude=%d",
         a2->pid, doorSid, hasSid ? 1 : 0, scriptOverrides ? 1 : 0, a1 == obj_dude ? 1 : 0);
+
+    // CE (from Fallout 2 Realtime 2026-11-15; F1 2026-12-15): the lock above only CLICKS. Whether a locked door opens
+    // is up to its script; the pad's use prompt hears the answer here, from the one place that knows it.
+    if (a1 == obj_dude && a2->frame == 0 && obj_is_locked(a2)) {
+        interact_prompt_note_locked_door(a2, !scriptOverrides && (a2->data.scenery.door.openFlags & 0x01) == 0);
+    }
 
     if (!scriptOverrides) {
         int start;

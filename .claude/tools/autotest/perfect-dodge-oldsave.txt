@@ -1,0 +1,10 @@
+# A save from before the perk Perfect Dodge (whatever SLOT01 the dev folder holds) still loads, without the perk.
+name perfect-dodge-oldsave
+map DESERT1.MAP
+loadslot 1
+duration 6
+note 2000 loaded
+
+expect loadslot 1 rc=0
+expect-not perfect-dodge-restore
+expect-not load-handler-failed

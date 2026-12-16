@@ -1,0 +1,38 @@
+# THE DODGE KEEPS HIS AIM (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): with LT held on a target he steps
+# aside FACING it -- still aiming at it (face=lock). Without a lock his facing does not change: a sidestep, not a run.
+# The stick is pushed a moment ahead of B and the walk turns him to it in that moment, so the dodge turns him back to
+# the facing he had while the stick rested (face=rest). A knife raider south of him. `screen` = the presented frame:
+#   1 mid-dodge with the lock   2 after it   3 mid-dodge without (still facing the raider)   4 after it
+name dodge-lock
+map DESERT1.MAP
+seed 1
+duration 8
+dude tile 20100 rot 0
+dude stat PE 8
+dude hp 300
+dude wield 8
+dude item 29 2
+
+spawn 16777291 22300 rot 5 wield 4 hostile hp 400
+
+# LT held: the lock; then a dodge to the right
+axis 1500 LT 32767
+axis 2200 LX 32767
+tap +40 B
+axis +60 LX 0
+screen +40
+screen +500
+# LT let go; a dodge to the left: he goes on facing the way the first one left him (the raider)
+axis 3300 LT -32768
+axis 3600 LX -32767
+tap +40 B
+axis +60 LX 0
+screen +40
+screen +500
+note +800 end
+
+# the checks (run.js)
+expect \[ACTION/lock-on\] target=\d+ src=LT
+expect \[ACTION/dodge\] n=1 .*face=lock
+# the second dodge faces as the first one ended (rot printed after the turn back)
+expect \[ACTION/dodge\] n=2 ang=180 tile=\d+ rot=2 face=(rest|kept)

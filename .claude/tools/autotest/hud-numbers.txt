@@ -1,0 +1,48 @@
+# HIT NUMBERS IN A REALTIME FIGHT (2026-12-14): white over a raider, gold with "!" for a critical, red over him. And the
+# pad's rumble (from Fallout 2): each blow on him asks for a pulse.
+name hud-numbers
+map DESERT1.MAP
+seed 5
+duration 18
+dude tile 20100 rot 2
+dude stat AG 10
+dude stat LK 10
+dude hp 400
+dude skill small_guns 200
+dude wield 8
+dude item 29 96
+
+spawn 16777291 20900 rot 5 wield 4 hp 300 hostile
+spawn 16777291 21104 rot 5 wield 4 hp 300 hostile
+
+axis 2600 LT 32767
+axis 3200 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 4600 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 6000 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 7400 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 8800 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis 10200 RT 32767
+axis +150 RT -32768
+screen +350
+screen +250
+axis +200 LT -32768
+
+expect \[COMBAT/hit-number\] who=\d+ pid=16777291
+expect \[COMBAT/hit-number\] who=18000
+expect \[COMBAT/rumble\] why=hit
+expect-not \[COMBAT/tb-

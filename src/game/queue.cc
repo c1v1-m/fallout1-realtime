@@ -1,10 +1,15 @@
 #include "game/queue.h"
 
+#include <utility>
+#include <vector>
+
 #include "game/actions.h"
 #include "game/critter.h"
 #include "game/display.h"
 #include "game/game.h"
+#include "game/game_trace.h"
 #include "game/gsound.h"
+#include "game/inventry.h"
 #include "game/item.h"
 #include "game/map.h"
 #include "game/message.h"
@@ -52,6 +57,11 @@ EventTypeDescription q_func[EVENT_TYPE_COUNT] = {
 // 0x662F4C
 static QueueListNode* queue;
 
+// The events this load could not give an owner -- the object they name is not on the loaded map -- with that
+// object's id (from Fallout 2 Realtime). A companion the party copy puts back later in the same load (party.cc)
+// takes his own back: his drugs wear off, a knockout wakes him. Only valid during the load that filled it.
+static std::vector<std::pair<QueueListNode*, int>> queue_orphans;
+
 // 0x490670
 void queue_init()
 {
@@ -75,6 +85,8 @@ int queue_exit()
 // 0x490688
 int queue_load(DB_FILE* stream)
 {
+    queue_orphans.clear();
+
     int count;
     if (db_freadInt(stream, &count) == -1) {
         return -1;
@@ -142,9 +154,14 @@ int queue_load(DB_FILE* stream)
 
         *nextPtr = queueListNode;
         nextPtr = &(queueListNode->next);
+
+        if (obj == NULL && objectId != -2) {
+            queue_orphans.push_back(std::make_pair(queueListNode, objectId));
+        }
     }
 
     if (rc == -1) {
+        queue_orphans.clear();
         while (queue != NULL) {
             QueueListNode* next = queue->next;
 
@@ -160,6 +177,27 @@ int queue_load(DB_FILE* stream)
     }
 
     return rc;
+}
+
+// Gives `owner` -- a companion just put back on the map -- the events of this load that name him or an item he
+// carries. Returns how many.
+int queue_adopt_orphans(Object* owner)
+{
+    int adopted = 0;
+    for (auto& orphan : queue_orphans) {
+        if (orphan.first == NULL || orphan.first->owner != NULL) {
+            continue;
+        }
+        Object* match = inven_find_id(owner, orphan.second);
+        if (match != NULL) {
+            orphan.first->owner = match;
+            adopted++;
+        }
+    }
+    if (adopted > 0) {
+        trace_event(TRACE_STATE, "queue-adopt", "id=%d events=%d", owner->id, adopted);
+    }
+    return adopted;
 }
 
 // 0x4907F4

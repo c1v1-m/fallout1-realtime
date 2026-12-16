@@ -45,6 +45,8 @@ bool combat_tb_dude_input_open(int* serial);
 bool combat_tb_end_pending();
 // The critter is one of the fight's active combatants (combat_list's first list_com).
 bool combat_tb_in_fight(Object* critter);
+// The turn-based fight's order from the one on turn now on, the dead left out; how many (the strip, fight_hud.cc).
+int combat_tb_order(Object** out, int max);
 // The first foe in the fight who will not stop by combat_end's own test (combatai_want_to_stop), NULL when END
 // COMBAT gets past every one (the pad's Hold Right: END TURN, else END COMBAT). Runs no script, but pumps
 // process_bk as that test does: not from the pad's mouse hook.

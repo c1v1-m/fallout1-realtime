@@ -1,0 +1,113 @@
+# TURN-BASED AFTER A LOAD IN A REALTIME FIGHT (MODS "Combat"; from Fallout 2's review 2026-11-30). A load while
+# isInCombat() is true runs combat_over_from_load, whose combat_end_due_to_load is a message to the original fight loop
+# the load interrupts. In Realtime no such loop runs (the realtime warm bit is what makes isInCombat() true there), so
+# the flag used to stay set -- and after MODS "Combat" -> Turn-based and a load in the SAME session, the first original
+# fight ended the dude's first turn at once (why=load) and combat() left through its load branch: no combat_over, the
+# game "in combat" with no loop, the stick dead. Now the flag is set only while combat()'s loop runs
+# (combat_tb_loop_depth) -- and vanilla's own case, a load on his turn inside the original's fight, still ends that one
+# fight (why=load). Fallout 1's harness has no timed `hostile`, so every fight here is opened by the pad: LT locks the
+# raider next to him (team 1, nobody's enemy until hit), RT punches.
+# The run starts in Turn-based (cfg line) and switches through MODS twice: to Realtime and back, so the MODS closes
+# never write Turn-based into fallout.cfg (the second close holds the run's own value out: [FLOW/cfg-save] held).
+#   1 START held: a quick save out of any fight (SLOT01)   2 MODS -> Realtime, F7 + Enter: the load puts it in force
+#   3 LT + RT: a REALTIME fight, and F7 loads in the middle of it   4 MODS -> Turn-based, F7
+#   5 LT + RT: the original's fight -- his first turn is his to play, the Right hold ends it, and round 2 comes
+#   6 F7 on his round-2 turn: the load ends that fight   7 LT + RT: a new fight, whole again
+# ⚠️ Writes build/Release/data/SAVEGAME/SLOT01 (the quick save) and fallout.cfg (the MODS closes): run it only through
+# the original session's scratchpad tbfork/f1safe.sh, which puts both back byte for byte.
+name tb-staleload
+map DESERT1.MAP
+seed 1
+duration 110
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude hp 600
+spawn 16777291 20300 rot 5 wield 4 team 1
+
+note 1000 save
+pad 1500 START 1
+pad 2500 START 0
+# MODS "Combat" -> Realtime: the pause menu, PREFERENCES, X MODS (opens on Travel speed), UP onto Combat, RB, B B B
+open 4000 options
+tap 5200 DOWN
+tap 5700 DOWN
+tap 6200 A
+tap 7600 X
+tap 8400 UP
+tap 9000 RB
+tap 10000 B
+tap 11200 B
+tap 12400 B
+# F7: the first quick load opens the slot list on slot 1, Enter loads it
+key 14000 321
+key 15000 13
+note 17000 loaded-realtime
+# a realtime fight: LT locks the raider, RT punches him
+axis 18000 LT 32767
+axis 18500 RT 32767
+axis 18650 RT -32768
+axis 19000 LT -32768
+wait +0 combat 8000
+note +1500 load-in-the-realtime-fight
+key +100 321
+note +3000 loaded-again
+# MODS "Combat" -> Turn-based, the same way; F7 loads straight away now
+open +500 options
+tap +1200 DOWN
+tap +500 DOWN
+tap +500 A
+tap +1400 X
+tap +800 UP
+tap +600 LB
+tap +1000 B
+tap +1200 B
+tap +1200 B
+key +1600 321
+note +2500 loaded-turn-based
+# the original's fight, opened the original way: LT + RT on him
+axis +500 LT 32767
+axis +500 RT 32767
+axis +150 RT -32768
+axis +300 LT -32768
+wait +0 turn 20000
+note +500 his-first-turn
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+wait +0 turn 20000
+# vanilla's own case: F7 on his turn INSIDE the original's fight -- its loop is on the stack, is told, and ends the fight
+# the load replaced; the next fight is a whole one again
+note +500 load-in-the-turn-based-fight
+key +300 321
+note +3000 loaded-out-of-it
+axis +500 LT 32767
+axis +500 RT 32767
+axis +150 RT -32768
+axis +300 LT -32768
+wait +0 turn 20000
+note +500 his-turn-in-the-next-fight
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+wait +0 turn 20000
+note +1000 end
+
+expect autotest\] start combat=tb
+expect save-slot\] slot=1 desc=Quick Save rc=0
+expect \[FLOW/mods-set\] row=combat value=realtime
+expect \[FLOW/combat-mode\] mode=realtime was=turn-based
+expect \[FLOW/combat-enter\]
+# the load in the realtime fight: no original loop to tell, so no flag left behind
+expect combat-over-load\] loop=0
+expect \[FLOW/mods-set\] row=combat value=turn-based
+expect \[FLOW/cfg-save\] held realtime_combat:run=0:file=1
+expect \[FLOW/combat-mode\] mode=turn-based was=realtime
+expect-count 2 \[COMBAT/tb-begin\] resume=0
+expect-count 2 \[INPUT/tb-pad\] Right-hold -> end-turn
+expect-count 2 \[COMBAT/tb-turn-end\] round=1 who=DUDE .*why=space
+expect-count 2 \[COMBAT/tb-turn\] round=2 who=DUDE
+# the load in the original's fight: its loop is told, and only that one fight ends on it
+expect combat-over-load\] loop=1
+expect-count 1 \[COMBAT/tb-turn-end\] .*why=load
+expect-count 1 \[COMBAT/tb-end\] why=load
+expect-not WARN/autotest\] wait-timeout
+expect-not load-handler-failed

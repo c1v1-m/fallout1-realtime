@@ -1,0 +1,52 @@
+# WHEN THE DODGE IS REFUSED, AND WHAT IT CUTS (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): a hit's STAGGER is
+# a stop by design -- B + stick in it is refused with the buzz. His own attack's WIND-UP (the pistol's raise) commits
+# him: refused. AFTER the shot has left the gun the follow-through is only animation: the dodge cuts it (cut=follow, as
+# a move does). A RELOAD in progress is cut too (it loads at its END, so it loads nothing) and its 2 AP come back. A
+# knife raider far off makes it a fight. (20 tiles, so that his first swing lands only after the reload step: one that
+# MISSES plays its dodge, the reload waits for that, and the step cut the miss's dodge instead -- from 16 tiles it came
+# down to that one roll, a hit in main's build and a miss in the one with Turn-based.)
+name dodge-refuse
+map DESERT1.MAP
+seed 1
+duration 11
+dude tile 20100 rot 2
+dude stat PE 8
+dude stat AG 10
+dude hp 300
+dude skill small_guns 150
+dude wield 8
+dude item 29 4
+
+spawn 16777291 24100 rot 5 wield 4 hostile hp 400
+
+# the stagger a hit gives him, at 1.6 s; B + stick inside it
+stagger 1.6
+axis 1650 LX 32767
+tap +20 B
+axis +40 LX 0
+# LT lock, RT: the pistol's raise -- B + stick inside it
+axis 2600 LT 32767
+axis 3000 RT 32767
+axis +80 RT -32768
+axis +40 LX -32767
+tap +20 B
+axis +40 LX 0
+# the shot is out: B + stick in its follow-through
+axis +480 LX 32767
+tap +20 B
+axis +40 LX 0
+axis +200 LT -32768
+# X: the reload (its animation), and B + stick in it
+tap 5200 X
+axis +320 LX -32767
+tap +20 B
+axis +40 LX 0
+note +1500 end
+
+# the checks (run.js)
+expect \[FLOW/test-stagger\]
+expect \[ACTION/dodge-refused\] why=stagger
+expect \[ACTION/dodge-refused\] why=windup
+expect \[ACTION/dodge\] n=\d .*cut=(follow|-)
+expect \[ACTION/dodge\] n=\d .*cut=reload
+expect \[INPUT/reload-cut\] refund=2

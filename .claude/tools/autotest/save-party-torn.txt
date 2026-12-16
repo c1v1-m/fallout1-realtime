@@ -1,0 +1,29 @@
+# A slot Steam Cloud delivered in part (2026-12-14): SAVE.DAT knows Ian, the map file is from before him. The load
+# says so; No keeps the game, Yes puts Ian back from the copy in SAVE.DAT. After save-party-old, in the same folder.
+name save-party-torn
+map SHADYW.MAP
+mapscript on
+seed 1
+duration 18
+party 16777292 1 7
+pad 1000 START 1
+pad 2100 START 0
+copyfile 3500 SAVEGAME\SHADYW.OLD SAVEGAME\SLOT01\SHADYW.SAV
+key 4500 321
+key 5500 13
+shot 6800
+tap 7300 B
+shot 8600
+tap 9200 A
+tap 10600 A
+shot 14000
+note 16000 end
+census
+
+expect party-backup-save\] .*pid=16777292 valid=1
+expect-count 2 slot-check\] slot=1 why=screen result=torn
+expect party-load-missing
+expect party-restore\] .*pid=16777292 tile=[1-9].* sid=0[0-9a-f]* vars=[1-9][0-9]* 
+expect party-backup-load\] records=1 missing=1 restored=1
+expect-not party-load-unresolved
+expect-not load-handler-failed

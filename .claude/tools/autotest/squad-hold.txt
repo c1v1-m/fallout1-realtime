@@ -1,0 +1,24 @@
+# SQUAD ORDERS (F2 port 2026-12-16): LT + Left = HOLD (Stay): Ian keeps his tile while the dude walks off and the raiders
+# come; he turns toward them and shoots from where he stands.
+name squad-hold
+map DESERT1.MAP
+seed 1
+duration 24
+dude tile 20100 rot 2
+dude stat PE 5
+dude hp 400
+
+spawn 16777292 19904 rot 5 wield 8 item 29 3 party
+spawn 16777291 24300 rot 5 wield 4 hostile hp 20
+
+axis 500 LT 32767
+tap 1100 LEFT
+axis 1500 LT -32768
+axis 2500 LX 32767
+axis 5000 LX 0
+note 22000 end
+
+expect \[ACTION/squad-order\] order=hold target=- companions=1 skipped=0 why=ok speaker=\d+
+expect \[FLOW/party-distance\] id=\d+ pid=16777292 dist=stay
+expect-not \[FLOW/follow-step\] id=\d+ pid=16777292
+expect-not \[FLOW/(walk-seg|chase-move|back-off|spread-step|party-leash|squad-walk-cut)\] id=\d+ pid=16777292

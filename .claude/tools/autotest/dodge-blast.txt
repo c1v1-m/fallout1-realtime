@@ -1,0 +1,23 @@
+# A BLAST IS DODGED BY THE I-FRAMES TOO (from Fallout 2 Realtime 2026-12-02, his „PROČ NEJDE DOdgenout i výbuch tho?“;
+# F1 port the same day). A super mutant's rockets (blast radius 3) at the dude 12 hexes off; the bot dodges sideways
+# `reaction` s after the mutant stops raising its gun, so the landing falls inside the dodge's i-frames (0.3 s) with him
+# still inside the radius: the blast goes off and does not take him (dodge-iframe kind=blast, the rocket's hit on him
+# hit=0).
+name dodge-blast
+map DESERT1.MAP
+seed 1
+duration 6
+reaction 0.38
+dude tile 20100 rot 2
+dude stat AG 8
+dude hp 3000
+dude armor 17
+
+spawn 16777225 22500 rot 5 wield 13 item 14 30 hostile
+
+at 0 quickstep
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 .*cost=2
+expect \[COMBAT/dodge-iframe\] .*kind=blast
+expect-not \[COMBAT/hit\] att=\d+ attPid=16777225 def=\d+ defPid=16777216 hit=1

@@ -1,0 +1,19 @@
+# Saving twice: the maps that did not change keep their old files, so Steam Cloud uploads a handful (2026-12-14).
+name save-keep
+map DESERT1.MAP
+loadslot 1
+seed 1
+duration 14
+pad 1500 START 1
+pad 2600 START 0
+pad 5500 START 1
+pad 6600 START 0
+key 9500 321
+key 10500 13
+note 12500 end
+
+expect save-keep-unchanged\] slot=1 kept=0 changed=1 unlisted=4
+expect save-keep-unchanged\] slot=1 kept=4 changed=1 unlisted=0
+expect slot-check\] slot=1 why=slot result=unknown
+expect slot-check\] slot=1 why=screen result=whole
+expect-not load-handler-failed

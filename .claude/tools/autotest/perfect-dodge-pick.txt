@@ -1,0 +1,22 @@
+# The perk Perfect Dodge offered at level 9 with Agility 8: the sheet opens on the perk window.
+name perfect-dodge-pick
+map DESERT1.MAP
+seed 1
+duration 14
+dude stat AG 8
+dude level 9
+open 1000 sheet
+shot +1200
+tap +300 DOWN
+tap +300 DOWN
+tap +300 DOWN
+tap +300 DOWN
+tap +300 DOWN
+tap +250 DOWN
+tap +250 DOWN
+shot +500
+tap +300 DOWN
+shot +500
+tap +300 DOWN
+shot +500
+note +800 end

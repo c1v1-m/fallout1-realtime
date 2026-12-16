@@ -1,0 +1,25 @@
+# MODS "Dodge" OFF (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): B is what it was before the dodge, the stick
+# pushed or not -- in a fight a B pressed with the stick pushed is no dodge, and its HOLD opens the drug wheel as ever.
+name dodge-mods-off
+map DESERT1.MAP
+seed 1
+duration 6
+cfg dodge 0
+dude tile 20100 rot 2
+dude hp 300
+dude item 40 2
+
+spawn 16777291 23300 rot 5 wield 4 hostile
+
+# B with the stick pushed, held: no dodge -- the drug wheel opens after the hold
+axis 2000 LX 32767
+pad +40 B 1
+axis +100 LX 0
+pad +500 B 0
+note +1500 end
+
+# the checks (run.js)
+expect \[FLOW/autotest\] cfg dodge=0 now=0
+expect-not \[INPUT/dodge-press\]
+expect-not \[ACTION/dodge
+expect-count 1 \[FLOW/world-hold\] on why=wheel

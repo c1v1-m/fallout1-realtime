@@ -1,0 +1,21 @@
+# RTSQ (F2 port 2026-12-16): hold fire, a weapon pick and F1's own Distance saved; squad-load reads them back.
+name squad-save
+map DESERT1.MAP
+seed 1
+duration 9
+dude tile 20100 rot 2
+dude hp 400
+
+spawn 16777292 19904 rot 5 wield 8 item 29 3 item 4 1 party
+
+squad 300 holdfire all
+squad 500 weapon 16777292 4
+squad 700 hold all
+pad 4000 start 1
+pad 5000 start 0
+note 8000 saved
+
+expect \[FLOW/squad-fire\] hold id=\d+ pid=16777292 why=order
+expect \[FLOW/squad-weapon\] pin id=\d+ pid=16777292 wpn=4
+expect \[STATE/squad-save\] n=1
+expect save-slot\] slot=1 desc=Quick Save rc=

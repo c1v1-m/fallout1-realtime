@@ -1,0 +1,17 @@
+# The perk Perfect Dodge through a save: START held = quick save, F7 + Enter = load it; the sheet then still lists it.
+name perfect-dodge-save
+map DESERT1.MAP
+seed 1
+duration 14
+dude perk 64
+pad 1500 START 1
+pad 2500 START 0
+key 4000 321
+key 5000 13
+open 7500 sheet
+shot +800
+tap +600 B
+note +800 end
+
+expect perfect-dodge-restore\] rank=1
+expect-not load-handler-failed

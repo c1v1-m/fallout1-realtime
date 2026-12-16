@@ -1,0 +1,50 @@
+# TURN-BASED: HOW FAR HIS AP REACH AND WHO IS NEXT (2026-12-14). Three raiders with knives, 10 AP, a 5 AP shot: the
+# bright line round the hexes he can still shoot from, the dim one round all he can walk to, the strip at the top with
+# the four in their order. A shot leaves 5 AP and a number over the one hit; their turn hides the lines.
+#   1 his turn   2-4 the shot's number   5 the lines after it   6-8 the enemies' turn
+name hud-turn
+map DESERT1.MAP
+seed 1
+duration 60
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 10
+dude hp 300
+dude skill small_guns 200
+dude wield 8
+dude item 29 24
+
+spawn 16777291 20900 rot 5 wield 4 hp 200 hostile
+spawn 16777291 21104 rot 5 wield 4 hp 200 hostile
+spawn 16777291 20696 rot 5 wield 4 hp 200 hostile
+
+wait 0 turn 30000
+note +100 his-turn
+axis +200 RX 16000
+axis +0 RY 12000
+wait +50 aimed 4000
+axis +0 RX 0
+axis +0 RY 0
+screen +700
+tap +200 A
+screen +500
+screen +200
+screen +300
+wait +300 ready 8000
+screen +300
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+screen +600
+screen +700
+screen +700
+wait +0 turn 40000
+screen +700
+note +500 end
+
+expect \[COMBAT/tb-reach\] tile=20100 ap=10 free=0 cost=5 hexes=\d+ attack=\d+ lines=\d+
+expect \[COMBAT/tb-reach\] tile=20100 ap=5 free=0 cost=5 hexes=\d+ attack=1 
+expect \[COMBAT/tb-order\] n=4 now=DUDE
+expect \[COMBAT/tb-order\] n=4 now=NPC
+expect \[COMBAT/hit-number\] who=\d+ pid=16777291
+expect-not WARN/autotest\] wait-timeout

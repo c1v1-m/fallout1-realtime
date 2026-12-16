@@ -1,0 +1,17 @@
+# THE PERK PERFECT DODGE (2026-12-14): dodge-bullet with the perk. A bullet dodged in the first 0.15 s of the dodge slows the
+# world for 0.6 s and gives the 2 AP back; one dodged later is only a dodge.
+name perfect-dodge
+map DESERT1.MAP
+seed 1
+duration 20
+reaction 0.05
+dude tile 20100 rot 2
+dude stat AG 8
+dude stat EN 8
+dude hp 300
+spawn 16777291 21300 rot 5 wield 8 item 29 6 hostile stat PE 10
+at 0 quickstep
+dude perk 64
+
+expect-count >=2 \[COMBAT/perfect-dodge\]
+expect-not \[COMBAT/perfect-dodge\] .*since=0\.(1[6-9]|[2-9])

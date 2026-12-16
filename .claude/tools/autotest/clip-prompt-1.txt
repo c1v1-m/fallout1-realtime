@@ -1,0 +1,14 @@
+# MODS film (2026-12-15, his „udělej filmy i pro ostatní řádky“): Name the action On -- the prompt over a body.
+name clip-prompt-1
+map DESERT1.MAP
+seed 1
+duration 6
+cfg prompt_action_word 1
+cfg combat_taunts 0
+dude tile 20100 rot 2
+dude hp 300
+spawn 16777291 20102 rot 5 dead
+at 0 idle
+clip 1500 prompt-1 40 60 16777291
+
+expect clip-done name=prompt-1 pictures=40 written=1
