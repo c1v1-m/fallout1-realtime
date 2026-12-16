@@ -24,7 +24,9 @@ tap 9000 UP
 tap 9300 UP
 tap 9600 UP
 tap 9900 UP
-tap 10300 RB
+tap 10100 UP
+# +1 UP: Preset row above Combat (2026-12-16)
+tap 10500 RB
 screen 11100
 tap 12000 B
 tap 13200 B

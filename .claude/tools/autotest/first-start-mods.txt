@@ -1,0 +1,15 @@
+# THE FIRST START (2026-12-16, his "dva mody"): the Vanilla / Mods picker; DOWN to Mods and A. On the build's own
+# defaults Mods changes no row (changed=0) -- the preset table matches the code's defaults.
+name first-start-mods
+map DESERT1.MAP
+seed 1
+duration 8
+open 1000 firststart
+screen +900
+tap +300 DOWN
+screen +500
+tap +300 A
+note +800 end
+expect first-start\] shown force=1
+expect mods-preset\] preset=mods changed=0 now=Mods
+expect first-start\] choice=mods

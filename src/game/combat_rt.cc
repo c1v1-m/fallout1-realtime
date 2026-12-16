@@ -2466,7 +2466,7 @@ static float rt_clock = 0.0f;
 #define RT_DODGE_HEXES 2.0f
 #define RT_DODGE_SECONDS 0.25f
 #define RT_DODGE_IFRAME_SECONDS 0.3f
-#define RT_DODGE_AP 2
+#define RT_DODGE_AP 3 // 2 until 2026-12-16 (his "3 AP": AC already dodges passively)
 // How long the art may take to show after the registration before "not dodging" means the body was taken.
 #define RT_DODGE_START_GRACE 0.12f
 // A request older than this was made before a frame that never ran (a screen, a frozen world): dropped.
@@ -9220,6 +9220,17 @@ static bool rt_fm_last_run = false;
 static float rt_fm_x = 0.0f; // sub-pixel position, of which obj->x/y is the rounded shadow
 static float rt_fm_y = 0.0f;
 static float rt_fm_frame = 0.0f; // walk-cycle accumulator, in frames
+
+// BACKING OFF FROM THE LOCK (2026-12-16, his „když mířím a jdu dozadu, tak chci aby při chůzi koukal na enemyho
+// čelně“, variant A of two -- A the walk played backwards, B a moonwalk (the walk forwards, the body sliding back):
+// „A“; and „couvání pomalejší“). With a lock on someone and the stick pushed away from them -- more than
+// RT_FM_BACK_ENTER_DEG off the line to them, until it comes back under RT_FM_BACK_LEAVE_DEG -- he keeps facing them,
+// his walk runs backwards, never a run, at RT_FM_BACK_SPEED of a walk (the legs slowed with it, so they stay on the
+// ground). Toward or past them he walks as before, turning with the stick. Free movement only (rt_fm_drive).
+#define RT_FM_BACK_SPEED 0.7f
+#define RT_FM_BACK_ENTER_DEG 110.0f
+#define RT_FM_BACK_LEAVE_DEG 90.0f
+static bool rt_fm_backing = false;
 static int rt_fm_facing = -1; // index into rt_hex_ccw, not a rotation
 // The tile rt_fm_x/y are measured from -- what combat_rt_dude_rest_offset checks before handing them
 // to dude_stand. -1 = no rest spot (map load, reset).
@@ -9414,6 +9425,7 @@ static void rt_fm_release()
     rt_fm_active = false;
     rt_stick_active = false;
     rt_fm_frame = 0.0f;
+    rt_fm_backing = false;
     rt_move_stuck_since = -1.0f; // input released: nothing is being refused any more
 
     if (obj_dude == NULL) {
@@ -9432,6 +9444,40 @@ static void rt_fm_release()
     tile_refresh_rect(&r, obj_dude->elevation);
     obj_set_frame(obj_dude, 0, &r);
     tile_refresh_rect(&r, obj_dude->elevation);
+}
+
+static bool rt_lock_cand_has(Object* obj);
+
+// Backing off from the lock (rt_fm_backing above): true, with the rotation that faces the locked target, while the
+// stick's angle points away from it.
+static bool rt_fm_backpedal_rot(float angle, int* rot)
+{
+    bool want = false;
+    Object* lock = rt_lock_target;
+    if (lock != NULL && rt_lock_cand_has(lock) && !critter_is_dead(lock) && lock->elevation == obj_dude->elevation
+        && lock->tile != obj_dude->tile) {
+        int ax, ay, bx, by;
+        if (tile_coord(obj_dude->tile, &ax, &ay, obj_dude->elevation) == 0
+            && tile_coord(lock->tile, &bx, &by, lock->elevation) == 0) {
+            float tx = (float)((bx + lock->x) - (ax + obj_dude->x));
+            float ty = (float)((by + lock->y) - (ay + obj_dude->y));
+            float toward = atan2f(-ty, tx) * 57.2957795f;
+            float d = fmodf(angle - toward + 540.0f, 360.0f) - 180.0f;
+            if (d < 0.0f) {
+                d = -d;
+            }
+            want = d >= (rt_fm_backing ? RT_FM_BACK_LEAVE_DEG : RT_FM_BACK_ENTER_DEG);
+            if (want) {
+                *rot = tile_dir(obj_dude->tile, lock->tile);
+            }
+        }
+    }
+    if (want != rt_fm_backing) {
+        trace_event(TRACE_FLOW, "fm-backpedal", "on=%d target=%d t=%.2f", want ? 1 : 0,
+            lock != NULL ? lock->pid : -1, rt_clock);
+        rt_fm_backing = want;
+    }
+    return want;
 }
 
 // One frame of free movement along `angle`.
@@ -9535,6 +9581,11 @@ static void rt_fm_drive(float angle, bool run, float dt)
     rt_cancel_flinch_for_move(obj_dude);
     rt_move_input_age = 0.0f;
 
+    int backRot = -1;
+    bool backing = rt_fm_backpedal_rot(angle, &backRot);
+    if (backing) {
+        run = false; // a backpedal is a walk
+    }
     int anim = run ? ANIM_RUNNING : ANIM_WALK;
     if (run) {
         rt_run_drops_sneak("free"); // vanilla: a run ends Sneak (Silent Running excepted)
@@ -9545,6 +9596,10 @@ static void rt_fm_drive(float angle, bool run, float dt)
     anim_move_speed(obj_dude, anim, &tps, &fps);
     if (tps <= 0.0f) {
         return; // art we cannot measure: leave the body alone rather than guess a speed
+    }
+    if (backing) {
+        tps *= RT_FM_BACK_SPEED;
+        fps *= RT_FM_BACK_SPEED;
     }
 
     // Re-sync if anything else moved him (a cut walk, a knockback, a map load). Our float position
@@ -9600,7 +9655,7 @@ static void rt_fm_drive(float angle, bool run, float dt)
         }
     }
 
-    int facing = rt_fm_facing_for(angle);
+    int facing = backing ? backRot : rt_fm_facing_for(angle);
     if (facing != obj_dude->rotation) {
         obj_set_rotation(obj_dude, facing, &r);
         if (haveDirty) {
@@ -9632,7 +9687,11 @@ static void rt_fm_drive(float angle, bool run, float dt)
     rt_fm_frame += fps * dt;
     while (rt_fm_frame >= 1.0f) {
         rt_fm_frame -= 1.0f;
-        obj_inc_frame(obj_dude, &r);
+        if (backing) {
+            obj_dec_frame(obj_dude, &r); // the walk backwards: his feet go behind him
+        } else {
+            obj_inc_frame(obj_dude, &r);
+        }
         if (haveDirty) {
             rect_min_bound(&dirty, &r, &dirty);
         } else {
@@ -18881,7 +18940,7 @@ void combat_rt_init()
     config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_DODGE_KEY, &dodge);
     rt_dodge_enabled = dodge != 0;
 
-    // MODS "Wild Wasteland" (death_rewind.cc). ON, his zapni v obou falloutech (2026-12-15).
+    // MODS "Wild Wasteland" (death_rewind.cc). ON, his „zapni v obou falloutech“ (2026-12-15).
     int wildWasteland = 1;
     config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_WILD_WASTELAND_KEY, &wildWasteland);
     death_rewind_set_enabled(wildWasteland != 0);
@@ -21795,6 +21854,22 @@ static bool rt_tracer_segment(RtTracer* tr, int* x0, int* y0, int* x1, int* y1, 
     return true;
 }
 
+// THE LOOK: A BLUR (2026-12-16, his pick „3 Smouha“ of four mock-ups -- glass, blur, faint; before it a solid 7 px
+// streak, his look A of 2026-10-18): the streak's colour laid over the ground, twice as long, its tail fading out, with
+// soft see-through edges above and below. A pellet (length 0) stays a dot, see-through as well.
+static void rt_tracer_blend_line(Rect* rect, int x0, int y0, int x1, int y1, int rgb, int a0, int a1)
+{
+    int dx = abs(x1 - x0);
+    int dy = abs(y1 - y0);
+    int n = dx > dy ? dx : dy;
+    for (int i = 0; i <= n; i++) {
+        int x = n > 0 ? x0 + (x1 - x0) * i / n : x0;
+        int y = n > 0 ? y0 + (y1 - y0) * i / n : y0;
+        int a = n > 0 ? a0 + (a1 - a0) * i / n : a1;
+        tile_overlay_blend(rect, x, y, rgb, a);
+    }
+}
+
 // The overlay (tile.cc refresh_game): every tracer in the air, clipped to what is being repainted.
 static void rt_tracers_render(Rect* rect, int elevation)
 {
@@ -21808,21 +21883,19 @@ static void rt_tracers_render(Rect* rect, int elevation)
         if (!rt_tracer_segment(tr, &x0, &y0, &x1, &y1, &gone)) {
             continue;
         }
-        int core = colorTable[tr->rgb];
         if (rt_tracer_underline) {
             int edge = colorTable[(((tr->rgb >> 10) & 31) * 2 / 3 << 10) | (((tr->rgb >> 5) & 31) * 2 / 3 << 5) | ((tr->rgb & 31) * 2 / 3)];
             tile_overlay_line(rect, x0, y0 + tr->thick, x1, y1 + tr->thick, edge);
         }
-        // A one-pixel pellet (buckshot) gets a dark pixel under it, so it reads on light ground
-        // without being drawn any bigger.
-        if (tr->length <= 0.0f && tr->thick == 1) {
-            tile_overlay_line(rect, x1, y1 + 1, x1, y1 + 1, colorTable[RT_RGB(4, 3, 2)]);
-        }
+        // A round pellet of thickness n is an n x n dot; a streak is n lines one under the other.
+        int dx = tr->length <= 0.0f ? tr->thick - 1 : 0;
+        int tx = x0 - (x1 - x0); // the tail: as long again behind the streak (nothing for a pellet)
+        int ty = y0 - (y1 - y0);
         for (int t = 0; t < tr->thick; t++) {
-            // A round pellet of thickness n is an n x n dot; a streak is n lines one under the other.
-            int dx = tr->length <= 0.0f ? tr->thick - 1 : 0;
-            tile_overlay_line(rect, x0, y0 + t, x1 + dx, y1 + t, core);
+            rt_tracer_blend_line(rect, tx, ty + t, x1 + dx, y1 + t, tr->rgb, 0, 200);
         }
+        rt_tracer_blend_line(rect, tx, ty - 1, x1 + dx, y1 - 1, tr->rgb, 0, 70);
+        rt_tracer_blend_line(rect, tx, ty + tr->thick, x1 + dx, y1 + tr->thick, tr->rgb, 0, 70);
     }
 }
 
@@ -21839,10 +21912,17 @@ static void rt_tracers_tick()
         bool live = rt_tracer_segment(tr, &x0, &y0, &x1, &y1, &gone);
         Rect now;
         if (live) {
-            now.ulx = (x0 < x1 ? x0 : x1) - 2;
-            now.uly = (y0 < y1 ? y0 : y1) - 2;
-            now.lrx = (x0 > x1 ? x0 : x1) + 2;
-            now.lry = (y0 > y1 ? y0 : y1) + 3;
+            // The tail drawn as long again behind the streak (rt_tracers_render).
+            int tx = x0 - (x1 - x0);
+            int ty = y0 - (y1 - y0);
+            int lox = tx < x0 ? tx : x0;
+            int hix = tx > x0 ? tx : x0;
+            int loy = ty < y0 ? ty : y0;
+            int hiy = ty > y0 ? ty : y0;
+            now.ulx = (lox < x1 ? lox : x1) - 2;
+            now.uly = (loy < y1 ? loy : y1) - 2;
+            now.lrx = (hix > x1 ? hix : x1) + 2;
+            now.lry = (hiy > y1 ? hiy : y1) + 3;
         }
         if (tr->elevation == map_elevation) {
             if (tr->painted) {
@@ -22046,12 +22126,221 @@ static void rt_squad_mark_render(Rect* rect, int elevation)
     }
 }
 
+// --- THE SHOT TRAIL (2026-12-16) ---------------------------------------------------------------------
+//
+// His „laser, plasma, rakety ... aby byly taky tak rozmazane“, after he picked the blur for the bullet tracers: a
+// rocket, a plasma ball, a laser bolt or a thrown item drags fading copies of its own sprite behind it, along its
+// flight, the nearest the most there. The sprite itself stays sharp on top. cfg shot_trail, the MODS row "Shot trails":
+// default ON (his „Ano, zapni“), Off in the Vanilla preset.
+#define RT_TRAIL_MAX ACTION_RT_FLYING_SLOTS
+#define RT_TRAIL_GHOSTS 4
+#define RT_TRAIL_STEP 4 // pixels between two copies
+static const int rt_trail_alpha[RT_TRAIL_GHOSTS] = { 120, 80, 48, 22 }; // nearest first, of 256
+
+typedef struct RtTrail {
+    Object* obj; // matched against the launched projectiles every frame, never followed on its own
+    int launchTile; // where it was first seen: the flight's direction is from there
+    int launchX;
+    int launchY;
+    int elevation;
+    bool painted;
+    Rect last;
+} RtTrail;
+
+static RtTrail rt_trails[RT_TRAIL_MAX];
+static int rt_shot_trail_cfg = -1;
+
+static bool rt_shot_trail_on()
+{
+    if (rt_shot_trail_cfg < 0) {
+        int v = 1;
+        config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "shot_trail", &v);
+        rt_shot_trail_cfg = v != 0 ? 1 : 0;
+    }
+    return rt_shot_trail_cfg != 0;
+}
+
+void combat_rt_set_shot_trail(bool on)
+{
+    rt_shot_trail_cfg = on ? 1 : 0;
+}
+
+bool combat_rt_get_shot_trail()
+{
+    return rt_shot_trail_on();
+}
+
+static RtTrail* rt_trail_of(Object* obj)
+{
+    for (int i = 0; i < RT_TRAIL_MAX; i++) {
+        if (rt_trails[i].obj == obj) {
+            return &rt_trails[i];
+        }
+    }
+    return NULL;
+}
+
+// The screen direction of the flight so far and how far it has come, in pixels; false before it has moved.
+static bool rt_trail_dir(RtTrail* t, Object* obj, float* ux, float* uy, float* len)
+{
+    int ax, ay, bx, by;
+    if (tile_coord(t->launchTile, &ax, &ay, obj->elevation) != 0 || tile_coord(obj->tile, &bx, &by, obj->elevation) != 0) {
+        return false;
+    }
+    float dx = (float)((bx + obj->x) - (ax + t->launchX));
+    float dy = (float)((by + obj->y) - (ay + t->launchY));
+    float l = sqrtf(dx * dx + dy * dy);
+    if (l < 2.0f) {
+        return false;
+    }
+    *ux = dx / l;
+    *uy = dy / l;
+    *len = l;
+    return true;
+}
+
+static int rt_trail_ghost_count(float len)
+{
+    int n = (int)(len / RT_TRAIL_STEP);
+    return n < RT_TRAIL_GHOSTS ? n : RT_TRAIL_GHOSTS;
+}
+
+static void rt_trails_render(Rect* rect, int elevation)
+{
+    if (!rt_shot_trail_on()) {
+        return;
+    }
+    for (int s = 0; s < ACTION_RT_FLYING_SLOTS; s++) {
+        Object* obj = action_rt_flying_at(s);
+        if (obj == NULL || obj->elevation != elevation) {
+            continue;
+        }
+        RtTrail* t = rt_trail_of(obj);
+        float ux, uy, len;
+        if (t == NULL || !rt_trail_dir(t, obj, &ux, &uy, &len)) {
+            continue;
+        }
+        int ghosts = rt_trail_ghost_count(len);
+        if (ghosts <= 0) {
+            continue;
+        }
+        CacheEntry* handle;
+        Art* art = art_ptr_lock(obj->fid, &handle);
+        if (art == NULL) {
+            continue;
+        }
+        int w = art_frame_width(art, obj->frame, obj->rotation);
+        int h = art_frame_length(art, obj->frame, obj->rotation);
+        unsigned char* data = art_frame_data(art, obj->frame, obj->rotation);
+        Rect cur;
+        obj_bound(obj, &cur);
+        if (data != NULL && w > 0 && h > 0) {
+            for (int k = ghosts; k >= 1; k--) {
+                int gx = (int)lroundf(-ux * RT_TRAIL_STEP * k);
+                int gy = (int)lroundf(-uy * RT_TRAIL_STEP * k);
+                for (int sy = 0; sy < h; sy++) {
+                    for (int sx = 0; sx < w; sx++) {
+                        unsigned char c = data[sy * w + sx];
+                        if (c == 0) {
+                            continue;
+                        }
+                        int lx = sx + gx;
+                        int ly = sy + gy;
+                        if (lx >= 0 && lx < w && ly >= 0 && ly < h && data[ly * w + lx] != 0) {
+                            continue; // under the sprite itself, which stays sharp
+                        }
+                        tile_overlay_blend(rect, cur.ulx + lx, cur.uly + ly, Color2RGB(c), rt_trail_alpha[k - 1]);
+                    }
+                }
+            }
+        }
+        art_ptr_unlock(handle);
+    }
+}
+
+// Once a frame: a trail for every new projectile, a repaint where each was and is, the gone ones let go.
+static void rt_trails_tick()
+{
+    bool on = rt_shot_trail_on();
+    for (int i = 0; i < RT_TRAIL_MAX; i++) {
+        RtTrail* t = &rt_trails[i];
+        if (t->obj == NULL) {
+            continue;
+        }
+        bool live = false;
+        for (int s = 0; s < ACTION_RT_FLYING_SLOTS; s++) {
+            if (action_rt_flying_at(s) == t->obj) {
+                live = true;
+                break;
+            }
+        }
+        if (!live) {
+            if (t->painted && t->elevation == map_elevation) {
+                tile_refresh_rect(&t->last, t->elevation);
+            }
+            t->obj = NULL;
+        }
+    }
+    if (!on) {
+        return;
+    }
+    for (int s = 0; s < ACTION_RT_FLYING_SLOTS; s++) {
+        Object* obj = action_rt_flying_at(s);
+        if (obj == NULL) {
+            continue;
+        }
+        RtTrail* t = rt_trail_of(obj);
+        if (t == NULL) {
+            t = rt_trail_of(NULL);
+            if (t == NULL) {
+                continue;
+            }
+            t->obj = obj;
+            t->launchTile = obj->tile;
+            t->launchX = obj->x;
+            t->launchY = obj->y;
+            t->elevation = obj->elevation;
+            t->painted = false;
+            continue;
+        }
+        float ux, uy, len;
+        Rect box;
+        obj_bound(obj, &box);
+        if (rt_trail_dir(t, obj, &ux, &uy, &len)) {
+            int reach = RT_TRAIL_STEP * rt_trail_ghost_count(len) + 1;
+            int gx = (int)lroundf(-ux * reach);
+            int gy = (int)lroundf(-uy * reach);
+            if (gx < 0) {
+                box.ulx += gx;
+            } else {
+                box.lrx += gx;
+            }
+            if (gy < 0) {
+                box.uly += gy;
+            } else {
+                box.lry += gy;
+            }
+        }
+        if (obj->elevation == map_elevation) {
+            Rect dirty = box;
+            if (t->painted) {
+                rect_min_bound(&dirty, &t->last, &dirty);
+            }
+            tile_refresh_rect(&dirty, obj->elevation);
+        }
+        t->elevation = obj->elevation;
+        t->last = box;
+        t->painted = true;
+    }
+}
+
 // The tile overlay (tile.cc refresh_game): the blast rings on the ground, then the tracers over them, then the
 // squad's chevrons over everything -- and over them the squad command mode's own marks (the outlines round who, the
 // brackets round the cursor's target; gamepad_ui through combat_rt_set_squad_mode_hooks), the topmost thing on the world.
 static void rt_world_overlay(Rect* rect, int elevation)
 {
     rt_blast_rings_render(rect, elevation);
+    rt_trails_render(rect, elevation);
     rt_tracers_render(rect, elevation);
     rt_squad_mark_render(rect, elevation);
     if (rt_squad_overlay_fn != NULL) {
@@ -26136,6 +26425,7 @@ void combat_rt_update(float dt)
 
     // Bullets in the air: repaint their streaks (rt_tracers_tick).
     rt_tracers_tick();
+    rt_trails_tick(); // ...and the fading copies behind rockets, plasma and laser bolts
     // ...and the rings where the blasts will go off, after the commits above took the ones that went off.
     rt_blast_rings_tick();
     // ...and the squad's focus (SQUAD ORDERS): over when its target died or left the floor, its chevron with it.
@@ -26332,7 +26622,7 @@ void combat_rt_update(float dt)
     // ⚠️ AND THE DODGE'S SLIDE IS MOVING (F2's review 2026-11-30). Its art is the duck (ANIM_DODGE_ANIM), neither a walk
     // nor a run, so it read as standing: the fastest refill at contact and the Bonus Move reserve topping up, through
     // two hexes in a quarter of a second -- every dodge near an enemy came back ~0.3 AP cheaper than its 2. The moving
-    // curve, then, and no reserve refill; but no walk or run drain either (below): its 2 AP are what the slide costs.
+    // curve, then, and no reserve refill; but no walk or run drain either (below): its RT_DODGE_AP are what the slide costs.
     bool dudeDodging = dudeInFight && rt_dodge_owns_body();
     bool dudeOnMovingCurve = (dudeWalking || dudeRunning || dudeDodging)
         && !(rt_move_blocked && rt_ap_empty_walks);

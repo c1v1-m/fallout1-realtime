@@ -40,6 +40,7 @@ note +1500 end
 
 # the checks (run.js)
 expect \[ACTION/dodge-refused\] why=stagger
-expect \[ACTION/dodge-refused\] why=ap ap=[01]
-expect-count 2 \[ACTION/dodge\] n=\d .*cost=2
+expect \[ACTION/dodge-refused\] why=ap ap=[0-2]
+# 3 AP since 2026-12-16: 5 -> 2, so the second press is refused as well
+expect-count 1 \[ACTION/dodge\] n=\d .*cost=3
 expect-count 2 \[FLOW/world-hold\] on why=wheel

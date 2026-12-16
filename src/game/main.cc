@@ -38,6 +38,7 @@
 #include "game/loadsave.h"
 #include "game/mainmenu.h"
 #include "game/map.h"
+#include "game/mods_page.h"
 #include "game/object.h"
 #include "game/pipboy.h"
 #include "game/options.h"
@@ -165,6 +166,7 @@ int gnw_main(int argc, char** argv)
             main_menu_show(1);
 
             mouse_show();
+            mods_first_start(); // once ever: Vanilla or Mods (his "dva mody", 2026-12-16)
             int mainMenuRc = main_menu_loop();
             mouse_hide();
 

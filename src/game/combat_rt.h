@@ -338,6 +338,8 @@ void combat_rt_set_tracer_look(float lengthHexes, int r, int g, int b, bool unde
 // grenade or rocket in the air goes off. 0 = off, 1 = with the Awareness perk (the default), 2 = always.
 void combat_rt_set_blast_ring(int mode);
 int combat_rt_get_blast_ring();
+void combat_rt_set_shot_trail(bool on); // the MODS row "Shot trails" (fading copies behind rockets, plasma, thrown items)
+bool combat_rt_get_shot_trail();
 // actions.cc, as a projectile's flight is launched: the tile it flies to (where its blast ring sits).
 void combat_rt_flight_launched(Object* projectile, int tile);
 

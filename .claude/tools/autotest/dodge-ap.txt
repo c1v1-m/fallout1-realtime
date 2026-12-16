@@ -1,5 +1,5 @@
-# THE DODGE COSTS 2 AP, NEVER ON CREDIT (from Fallout 2 Realtime 2026-11-30; F1 port 2026-12-02): a dude with Agility 1
-# has a pool of 5. Three dodges 0.35 s apart: 5 -> 3, 3 -> 1, and the third press finds 1 AP -- refused with the usual
+# THE DODGE COSTS 3 AP, NEVER ON CREDIT (2 until 2026-12-16, his "3 AP"): a dude with Agility 1 has a pool of 5.
+# Three presses 0.35 s apart: 5 -> 2, and the second press finds 2 AP -- refused with the usual
 # buzz, and he does not move. The stick is let go a frame after each press (the slide goes on by itself), so no walk
 # follows a refused one either.
 name dodge-ap
@@ -24,7 +24,8 @@ axis +20 LX 0
 note +1500 end
 
 # the checks (run.js)
-expect-count 2 \[ACTION/dodge\] n=\d .*cost=2
-expect \[ACTION/dodge-refused\] why=ap ap=[01]
+expect \[ACTION/dodge\] n=1 .*cost=3
+expect-not \[ACTION/dodge\] n=\d .*cost=2
+expect \[ACTION/dodge-refused\] why=ap ap=2
 expect-not \[ACTION/dodge\] n=3
 expect-not \[ACTION/dodge-end\] n=3

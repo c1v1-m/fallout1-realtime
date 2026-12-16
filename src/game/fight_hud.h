@@ -21,6 +21,10 @@ void fight_hud_note_hit(Object* victim, int damage, bool hit, bool critical);
 // The tile overlay's part (combat_rt's rt_world_overlay).
 void fight_hud_render(Rect* rect, int elevation);
 
+// Does a hit number lie over this screen rect now? The use prompt gives way to it (his "cisla jsou za rukou
+// promptu pro loot a neni cislo videt").
+bool fight_hud_number_over(const Rect* r);
+
 void fight_hud_set_numbers(bool on);
 bool fight_hud_get_numbers();
 

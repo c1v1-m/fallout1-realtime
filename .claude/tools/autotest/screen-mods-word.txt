@@ -23,6 +23,8 @@ tap 6000 UP
 tap 6400 UP
 tap 6800 UP
 tap 7300 UP
+tap 7500 UP
+# +1 UP: Preset row above Combat (2026-12-16)
 shot 8100
 tap 8900 RB
 shot 9700

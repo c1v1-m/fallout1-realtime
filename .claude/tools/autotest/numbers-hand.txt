@@ -1,0 +1,18 @@
+# A HIT NUMBER IN FRONT OF THE LOOT HAND (2026-12-16, his "cisla jsou za rukou promptu pro loot"): a body by the dude
+# has the hand, a raider beats the dude; every number over the hand sends the hand away till it has risen past.
+name numbers-hand
+map DESERT1.MAP
+seed 5
+duration 14
+dude tile 20100 rot 2
+dude hp 400
+dude wield 8
+
+spawn 16777291 20101 rot 5 item 29 10 dead
+spawn 16777291 20500 rot 5 wield 4 hp 300 hostile
+screen 3300
+screen 3420
+screen 3560
+screen 3760
+screen 4300
+expect ip-yield-number

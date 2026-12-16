@@ -20,6 +20,6 @@ spawn 16777291 21300 rot 5 wield 8 item 29 6 hostile stat PE 10
 at 0 quickstep
 
 # the checks (run.js)
-expect \[ACTION/dodge\] n=1 .*cost=2
+expect \[ACTION/dodge\] n=1 .*cost=3
 expect-count >=2 \[COMBAT/dodge-iframe\] .*kind=bullet
 expect-not \[COMBAT/dodge-iframe\] .*kind=(melee|thrown|proj)

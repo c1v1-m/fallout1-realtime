@@ -32,8 +32,8 @@ screen +500
 note +1000 end
 
 # the checks (run.js)
-expect \[ACTION/dodge\] n=1 ang=0 .*cost=2 .*src=pad
-expect \[ACTION/dodge\] n=2 ang=135 .*cost=2 .*src=pad
+expect \[ACTION/dodge\] n=1 ang=0 .*cost=3 .*src=pad
+expect \[ACTION/dodge\] n=2 ang=135 .*cost=3 .*src=pad
 expect-count 2 \[ACTION/dodge-end\] n=\d why=done moved=2\.00 dist=2
 # the press was the dodge's alone
 expect-not \[ACTION/cancel\]

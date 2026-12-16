@@ -26,6 +26,7 @@
 #include "plib/gnw/gnw.h"
 #include "plib/gnw/grbuf.h"
 #include "plib/gnw/input.h"
+#include "plib/gnw/mouse.h"
 #include "plib/gnw/svga.h"
 #include "plib/db/db.h"
 #include "plib/gnw/text.h"
@@ -72,6 +73,7 @@ struct ModsOption {
 // movement and the row labelled Free movement switched the language. The static_asserts under the
 // table are the guard -- add a row in ONE place and the build stops.
 enum {
+    MODS_PRESET, // 2026-12-16 his "dva mody": Vanilla / Mods at once; the first start asks (mods_first_start)
     MODS_COMBAT_MODE, // row 0: the rows keep their places from the bottom, where the MODS screen tests count them
     MODS_TRAVEL_SPEED, // the row the screen opens on (mods_page), as it did before Combat sat above it
     MODS_DOOR_MAGNET,
@@ -90,6 +92,7 @@ enum {
     MODS_CAM_LEAN,
     MODS_SCRIPT_FLOAT,
     MODS_HIT_STAGGER,
+    MODS_SHOT_TRAIL,
     MODS_HIT_NUMBERS,
     MODS_RUMBLE,
     MODS_MOUSE,
@@ -112,6 +115,22 @@ enum {
 };
 
 static constexpr ModsOption mods_options[MODS_COUNT] = {
+    {
+        // Not a lever of its own: it sets the rows below (mods_presets). "Custom" is only shown, never stepped to.
+        "Preset",
+        { "Vanilla", "Mods", "Custom" },
+        {
+            "The original game in real time. Dodge and flying shots stay,",
+            "This build as it ships: hit numbers, Wild Wasteland, smooth",
+            "Your own mix of the rows below.",
+        },
+        {
+            "every other extra is off. Screen and language are untouched.",
+            "movement and the rest. Screen and language are untouched.",
+            "LB / RB sets Vanilla or Mods again.",
+        },
+        3,
+    },
     {
         // The index is the cfg value (realtime_combat): the original first, as on the other rows.
         "Combat",
@@ -352,6 +371,19 @@ static constexpr ModsOption mods_options[MODS_COUNT] = {
         2,
     },
     {
+        "Shot trails",
+        { "Off", "On" },
+        {
+            "As shipped: rockets, plasma and thrown items fly as sharp pictures.",
+            "Rockets, plasma, laser bolts and thrown items drag a fading",
+        },
+        {
+            NULL,
+            "blur behind them as they fly.",
+        },
+        2,
+    },
+    {
         "Hit numbers",
         { "Off", "On" },
         {
@@ -503,7 +535,7 @@ static constexpr ModsOption mods_options[MODS_COUNT] = {
         },
         {
             NULL,
-            "fight it costs 2 AP. A hit or a blast as you step off misses.",
+            "fight it costs 3 AP. A hit or a blast as you step off misses.",
         },
         2,
     },
@@ -611,6 +643,7 @@ static constexpr bool mods_label_is(int index, const char* expected)
     return *a == *expected;
 }
 
+static_assert(mods_label_is(MODS_PRESET, "Preset"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_COMBAT_MODE, "Combat"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_TRAVEL_SPEED, "Travel speed"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_DOOR_MAGNET, "Doorway assist"), "MODS row order drifted");
@@ -629,6 +662,7 @@ static_assert(mods_label_is(MODS_COMBAT_BOX_SOUND, "Combat box sound"), "MODS ro
 static_assert(mods_label_is(MODS_CAM_LEAN, "Camera leans to target"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_SCRIPT_FLOAT, "Script lines as floating text"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_HIT_STAGGER, "Hits stagger"), "MODS row order drifted");
+static_assert(mods_label_is(MODS_SHOT_TRAIL, "Shot trails"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_HIT_NUMBERS, "Hit numbers"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_RUMBLE, "Rumble"), "MODS row order drifted");
 static_assert(mods_label_is(MODS_MOUSE, "Mouse"), "MODS row order drifted");
@@ -654,6 +688,71 @@ static const float mods_travel_values[4] = { 1.0f, 0.75f, 0.67f, 0.5f };
 
 static int mods_sel = 0;
 static int mods_value[MODS_COUNT];
+
+// THE TWO PRESETS (his "1 mod vanilla, proste vanilla s real time gameplayem. a druhej ze tam jsou ty cisla a ty mods
+// jsou on"): each row's value under Vanilla and under Mods. Mods = the code's defaults, which are his settings.
+struct ModsPresetRow {
+    int row;
+    int vanilla;
+    int mods;
+};
+
+static const ModsPresetRow mods_presets[] = {
+    { MODS_COMBAT_MODE, 1, -1 }, // Vanilla is the original in REAL TIME (his words); Mods leaves the mode chosen
+    { MODS_TRAVEL_SPEED, 0, 0 },
+    { MODS_DOOR_MAGNET, 0, 1 },
+    { MODS_NPC_SLIDE, 0, 1 },
+    { MODS_KNOCKDOWN_AGILITY, 0, 1 },
+    { MODS_CAM_SMOOTH, 0, 1 },
+    { MODS_RADAWAY, 0, 0 },
+    { MODS_RELOAD_ANIM, 0, 1 },
+    { MODS_LOOK_AROUND, 0, 1 },
+    { MODS_SCRIPT_TURNS, 1, 1 },
+    { MODS_FREE_MOVE, 0, 1 },
+    { MODS_SMOOTH_MOTION, 0, 1 },
+    { MODS_COMBAT_BOX_SOUND, 1, 0 },
+    { MODS_CAM_LEAN, 0, 1 },
+    { MODS_SCRIPT_FLOAT, 0, 1 },
+    { MODS_HIT_STAGGER, 0, 1 },
+    { MODS_SHOT_TRAIL, 0, 1 },
+    { MODS_HIT_NUMBERS, 0, 1 },
+    { MODS_MOUSE, 0, 1 },
+    { MODS_FORGIVE_STRAY, 0, 1 },
+    { MODS_CROWD_ROOM, 0, 1 },
+    { MODS_TACTICAL_AI, 0, 1 },
+    { MODS_WILD_WASTELAND, 0, 1 },
+    { MODS_SPOT_ENCOUNTERS, 0, 1 },
+    { MODS_QUEST_LINE, 0, 1 },
+    { MODS_RT_RELOAD, 0, 1 },
+    { MODS_PAD_LOST, 0, 1 },
+    { MODS_DODGE, 1, 1 }, // his pick: dodge and flying shots belong to the realtime fight, Vanilla keeps them
+    { MODS_BONUS_MOVE, 2, 1 },
+    { MODS_PROJECTILES, 1, 1 },
+    { MODS_PROMPT_WORD, 0, 0 },
+    { MODS_BLAST_RING, 0, 1 },
+};
+
+#define MODS_PRESET_VANILLA 0
+#define MODS_PRESET_MODS 1
+#define MODS_PRESET_CUSTOM 2
+
+// Which preset the rows show now: the first whose every value matches, else Custom.
+static int mods_preset_match()
+{
+    for (int p = MODS_PRESET_VANILLA; p <= MODS_PRESET_MODS; p++) {
+        bool all = true;
+        for (size_t i = 0; i < sizeof(mods_presets) / sizeof(mods_presets[0]) && all; i++) {
+            int want = p == MODS_PRESET_VANILLA ? mods_presets[i].vanilla : mods_presets[i].mods;
+            if (want >= 0 && mods_value[mods_presets[i].row] != want) {
+                all = false;
+            }
+        }
+        if (all) {
+            return p;
+        }
+    }
+    return MODS_PRESET_CUSTOM;
+}
 
 // --- THE INTERNAL RESOLUTION ROW ----------------------------------------------------------------
 //
@@ -894,6 +993,7 @@ static void mods_load()
     mods_value[MODS_CAM_LEAN] = combat_rt_get_cam_lean() ? 1 : 0;
     mods_value[MODS_SCRIPT_FLOAT] = gdialog_get_script_float() ? 1 : 0;
     mods_value[MODS_HIT_STAGGER] = combat_rt_get_flinch_chance() > 0.0f ? 1 : 0;
+    mods_value[MODS_SHOT_TRAIL] = combat_rt_get_shot_trail() ? 1 : 0;
     mods_value[MODS_HIT_NUMBERS] = fight_hud_get_numbers() ? 1 : 0;
     mods_value[MODS_RUMBLE] = gamepad_ui_get_rumble() ? 1 : 0;
     mods_value[MODS_MOUSE] = combat_rt_get_mouse_hold_walk() ? 1 : 0;
@@ -950,6 +1050,8 @@ static void mods_load()
         && lang != NULL && strcmp(lang, CZECH) == 0) {
         mods_value[MODS_LANGUAGE] = 1;
     }
+
+    mods_value[MODS_PRESET] = mods_preset_match();
 }
 
 // Apply one row: live value first, then the cfg. The cfg write is what survives the session; the
@@ -1224,6 +1326,13 @@ static void mods_apply(int index)
         config_set_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_BLAST_RING_KEY, v);
         break;
     }
+    case MODS_SHOT_TRAIL: {
+        // DEFAULT ON -- his "Ano, zapni" (2026-12-16). Live: the next frame draws the trails or not.
+        bool v = mods_value[index] != 0;
+        combat_rt_set_shot_trail(v);
+        config_set_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "shot_trail", v ? 1 : 0);
+        break;
+    }
     case MODS_HIT_NUMBERS: {
         // DEFAULT ON -- his „Zkusíme to“ (2026-12-14). Live: the next blow reads it.
         bool v = mods_value[index] != 0;
@@ -1278,6 +1387,25 @@ static void mods_apply(int index)
 // SPACE THAT IS LEFT, not from a constant: this screen has grown from three settings to eight
 // without anyone touching the geometry, and a fixed row pitch is exactly how the ninth would have
 // been drawn off the bottom edge with nothing complaining.
+// Every row of the preset to its value, live and in the cfg, as LB / RB on each row would.
+static void mods_preset_apply(int preset)
+{
+    int changed = 0;
+    for (size_t i = 0; i < sizeof(mods_presets) / sizeof(mods_presets[0]); i++) {
+        int want = preset == MODS_PRESET_VANILLA ? mods_presets[i].vanilla : mods_presets[i].mods;
+        int row = mods_presets[i].row;
+        if (want >= 0 && mods_value[row] != want) {
+            trace_event(TRACE_FLOW, "mods-preset-row", "row=%s from=%d to=%d", mods_options[row].label, mods_value[row], want);
+            mods_value[row] = want;
+            mods_apply(row);
+            changed++;
+        }
+    }
+    mods_value[MODS_PRESET] = mods_preset_match();
+    trace_event(TRACE_FLOW, "mods-preset", "preset=%s changed=%d now=%s", preset == MODS_PRESET_VANILLA ? "vanilla" : "mods",
+        changed, mods_options[MODS_PRESET].values[mods_value[MODS_PRESET]]);
+}
+
 static void mods_layout()
 {
     mods_w = screenGetWidth() - 80;
@@ -1633,10 +1761,21 @@ void mods_page()
             mods_draw();
         }
 
-        if (step != 0) {
+        if (step != 0 && mods_sel == MODS_PRESET) {
+            // Vanilla <-> Mods; from Custom, left is Vanilla and right is Mods.
+            int now = mods_value[MODS_PRESET];
+            int next = now == MODS_PRESET_CUSTOM ? (step < 0 ? MODS_PRESET_VANILLA : MODS_PRESET_MODS)
+                                                 : (now == MODS_PRESET_VANILLA ? MODS_PRESET_MODS : MODS_PRESET_VANILLA);
+            mods_preset_apply(next);
+            trace_event(TRACE_FLOW, "mods-row", "row=%s value=%s", mods_options[mods_sel].label,
+                mods_options[mods_sel].values[mods_value[mods_sel]]);
+            gsound_play_sfx_file("ib1p1xx1");
+            mods_draw();
+        } else if (step != 0) {
             int count = mods_options[mods_sel].count;
             mods_value[mods_sel] = (mods_value[mods_sel] + step + count) % count;
             mods_apply(mods_sel);
+            mods_value[MODS_PRESET] = mods_preset_match();
             // The row by its name and the value it took: the MODS screen tests count rows up to theirs, and a row
             // added in between would otherwise only show on the picture.
             trace_event(TRACE_FLOW, "mods-row", "row=%s value=%s", mods_options[mods_sel].label,
@@ -1663,6 +1802,142 @@ void mods_page()
 
     if (pad != NULL) {
         gamepad_ui_set_self_nav(false);
+    }
+}
+
+// THE FIRST START (2026-12-16, his "at jsou pri prvnim spusteni dva mody"): over the title menu, once, before
+// anything is played -- Vanilla (the original in real time) or Mods (this build as it ships). Afterwards MODS'
+// top row "Preset" switches between them. Shown until a choice is made; the cfg remembers it (first_start_done).
+#define MODS_FS_W 440
+#define MODS_FS_H 190
+
+static void mods_fs_draw(int win, int sel)
+{
+    unsigned char* buf = win_get_buf(win);
+    int pitch = MODS_FS_W;
+    buf_fill(buf, MODS_FS_W, MODS_FS_H, pitch, colorTable[0]);
+    draw_box(buf, pitch, 0, 0, MODS_FS_W - 1, MODS_FS_H - 1, colorTable[992]);
+
+    text_font(101);
+    int lineH = text_height();
+    const char* title = "HOW DO YOU WANT TO PLAY?";
+    text_to_buf(buf + 16 * pitch + (MODS_FS_W - text_width(title)) / 2, title, pitch, pitch, colorTable[32767]);
+    draw_line(buf, pitch, MODS_PAD, 16 + lineH + 8, MODS_FS_W - MODS_PAD, 16 + lineH + 8, colorTable[992]);
+
+    for (int i = 0; i < 2; i++) {
+        int y = 16 + lineH + 20 + i * (lineH + 10);
+        bool on = i == sel;
+        char label[32];
+        snprintf(label, sizeof(label), on ? "> %s <" : "%s", mods_options[MODS_PRESET].values[i]);
+        text_to_buf(buf + y * pitch + (MODS_FS_W - text_width(label)) / 2, label, pitch, pitch,
+            on ? colorTable[32767] : colorTable[992]);
+    }
+
+    int helpY = 16 + lineH + 20 + 2 * (lineH + 10) + 8;
+    draw_line(buf, pitch, MODS_PAD, helpY - 6, MODS_FS_W - MODS_PAD, helpY - 6, colorTable[992]);
+    text_to_buf(buf + (helpY + 2) * pitch + MODS_PAD, mods_options[MODS_PRESET].help[sel], pitch, pitch, colorTable[992]);
+    text_to_buf(buf + (helpY + 4 + lineH) * pitch + MODS_PAD, mods_options[MODS_PRESET].help2[sel], pitch, pitch,
+        colorTable[992]);
+
+    const char* later = "Change it later: Preferences, X Mods, Preset.";
+    const char* hint = "A / Enter choose";
+    int hintY = MODS_FS_H - lineH - 12;
+    text_to_buf(buf + (hintY - lineH - 4) * pitch + MODS_PAD, later, pitch, pitch, colorTable[992]);
+    text_to_buf(buf + hintY * pitch + MODS_PAD, hint, pitch, pitch, colorTable[992]);
+    win_draw(win);
+}
+
+void mods_first_start(bool force)
+{
+    int done = 0;
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "first_start_done", &done);
+    if (done != 0 && !force) {
+        return;
+    }
+
+    int x = (screenGetWidth() - MODS_FS_W) / 2;
+    int y = (screenGetHeight() - MODS_FS_H) / 2;
+    int win = win_add(x, y, MODS_FS_W, MODS_FS_H, colorTable[0], WINDOW_MOVE_ON_TOP);
+    if (win == -1) {
+        return;
+    }
+
+    SDL_GameController* pad = gamepad_ui_get_controller();
+    if (pad != NULL) {
+        gamepad_ui_set_self_nav(true);
+    }
+
+    int sel = 0;
+    mods_fs_draw(win, sel);
+    trace_event(TRACE_FLOW, "first-start", "shown force=%d", force ? 1 : 0);
+
+    bool prevUp = true; // a button still down from the menu before is not a press here
+    bool prevDown = true;
+    bool prevA = true;
+    bool chosen = false;
+    while (!chosen) {
+        sharedFpsLimiter.mark();
+
+        int keyCode = get_input();
+        int move = 0;
+        switch (keyCode) {
+        case KEY_ARROW_UP:
+            move = -1;
+            break;
+        case KEY_ARROW_DOWN:
+            move = 1;
+            break;
+        case KEY_RETURN:
+        case KEY_ESCAPE:
+            chosen = true;
+            break;
+        }
+
+        int lineH = text_height();
+        for (int i = 0; i < 2; i++) {
+            int ry = y + 16 + lineH + 20 + i * (lineH + 10);
+            if ((mouse_get_buttons() & MOUSE_EVENT_LEFT_BUTTON_UP) != 0
+                && mouse_click_in(x + MODS_PAD, ry - 3, x + MODS_FS_W - MODS_PAD, ry + lineH + 3)) {
+                sel = i;
+                chosen = true;
+            }
+        }
+
+        if (pad != NULL) {
+            SDL_GameControllerUpdate();
+            bool up = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_UP) != 0;
+            bool down = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN) != 0;
+            bool a = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
+            if (up && !prevUp) move = -1;
+            if (down && !prevDown) move = 1;
+            if (move == 0) move = gamepad_ui_menu_stick_step();
+            if (a && !prevA) chosen = true;
+            prevUp = up;
+            prevDown = down;
+            prevA = a;
+        }
+
+        if (move != 0 && !chosen) {
+            sel = (sel + move + 2) % 2;
+            gsound_play_sfx_file("ib1p1xx1");
+            mods_fs_draw(win, sel);
+        }
+
+        renderPresent();
+        sharedFpsLimiter.throttle();
+    }
+
+    gsound_play_sfx_file("ib1p1xx1");
+    mods_load();
+    mods_preset_apply(sel == 0 ? MODS_PRESET_VANILLA : MODS_PRESET_MODS);
+    config_set_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "first_start_done", 1);
+    gconfig_save();
+    trace_event(TRACE_FLOW, "first-start", "choice=%s", sel == 0 ? "vanilla" : "mods");
+
+    win_delete(win);
+    if (pad != NULL) {
+        gamepad_ui_set_self_nav(false);
+        gamepad_ui_bump_input_epoch(); // the A that chose is still down: not a click on the menu behind
     }
 }
 

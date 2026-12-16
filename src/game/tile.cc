@@ -1112,6 +1112,22 @@ void tile_overlay_line(Rect* clip, int x0, int y0, int x1, int y1, int color)
     }
 }
 
+void tile_overlay_blend(Rect* clip, int x, int y, int rgb, int alpha)
+{
+    if (x < clip->ulx || x > clip->lrx || y < clip->uly || y > clip->lry || alpha <= 0) {
+        return;
+    }
+    if (alpha > 256) {
+        alpha = 256;
+    }
+    unsigned char* p = &buf[y * buf_full + x];
+    int bg = Color2RGB(*p);
+    int r = (((bg >> 10) & 31) * (256 - alpha) + ((rgb >> 10) & 31) * alpha) >> 8;
+    int g = (((bg >> 5) & 31) * (256 - alpha) + ((rgb >> 5) & 31) * alpha) >> 8;
+    int b = ((bg & 31) * (256 - alpha) + (rgb & 31) * alpha) >> 8;
+    *p = colorTable[(r << 10) | (g << 5) | b];
+}
+
 // 0x49E138
 static void refresh_mapper(Rect* rect, int elevation)
 {

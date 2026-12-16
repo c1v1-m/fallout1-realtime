@@ -44,6 +44,10 @@ void tile_debug_ring_set(int radius);
 typedef void (*TileOverlayFn)(Rect* rect, int elevation);
 void tile_set_overlay(TileOverlayFn fn);
 void tile_overlay_line(Rect* clip, int x0, int y0, int x1, int y1, int color);
+
+// One pixel of a 15-bit colour laid over what is already there, alpha 0..256 (256 = solid): a see-through
+// tracer (2026-12-16). The palette's nearest colour to the mix.
+void tile_overlay_blend(Rect* clip, int x, int y, int rgb, int alpha);
 int tile_debug_ring_get();
 
 int tile_coord(int tile, int* x, int* y, int elevation);

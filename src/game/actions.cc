@@ -1124,6 +1124,18 @@ static ActionFlight action_rt_flights[ACTION_RT_FLIGHT_MAX];
 // drops); the flight record itself is let go at the launch.
 static Object* action_rt_flying[ACTION_RT_FLIGHT_MAX];
 
+Object* action_rt_flying_at(int index)
+{
+    if (index < 0 || index >= ACTION_RT_FLIGHT_MAX) {
+        return NULL;
+    }
+    Object* projectile = action_rt_flying[index];
+    if (projectile == NULL || (projectile->flags & OBJECT_HIDDEN) != 0) {
+        return NULL;
+    }
+    return projectile;
+}
+
 // How many thrown or fired projectiles (a rocket, a plasma ball, a grenade, a knife) are visible in the
 // air right now -- the self-played runs photograph them, as they do the bullet tracers.
 int action_rt_flights_in_air()

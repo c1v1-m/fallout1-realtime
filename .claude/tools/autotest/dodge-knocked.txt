@@ -30,11 +30,11 @@ screen +600
 note +1000 end
 
 # the checks (run.js)
-expect \[ACTION/dodge\] n=1 ang=0 .*cost=2
+expect \[ACTION/dodge\] n=1 ang=0 .*cost=3
 expect \[FLOW/test-knockdown\] id=18000
 expect \[ACTION/dodge-end\] n=1 why=taken
 expect \[COMBAT/react\] pid=16777216 id=18000 none->falling
 expect \[COMBAT/react\] pid=16777216 id=18000 standing->none
-expect \[ACTION/dodge\] n=2 ang=180 .*cost=2
+expect \[ACTION/dodge\] n=2 ang=180 .*cost=3
 expect \[ACTION/dodge-end\] n=2 why=done moved=2\.00
 expect-not \[WARN/

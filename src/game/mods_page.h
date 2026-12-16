@@ -22,6 +22,10 @@ void mods_page();
 // once. The game switches as soon as no fight is on. Returns the value now chosen: 1 Realtime, 0 Turn-based.
 int mods_toggle_combat_mode(const char* by);
 
+// The first start (2026-12-16): over the title menu, once, Vanilla or Mods -- MODS "Preset" set to it. Does nothing
+// once chosen (cfg first_start_done), unless forced (the autotest's "open firststart").
+void mods_first_start(bool force = false);
+
 } // namespace fallout
 
 #endif /* FALLOUT_GAME_MODS_PAGE_H_ */

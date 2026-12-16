@@ -44,10 +44,17 @@ namespace fallout {
 // A number keeps the spot it was born at, never the body: that may be gone before the number is.
 
 #define FH_NUM_MAX 12
-#define FH_NUM_MS 900 // how long it is up
-#define FH_NUM_RISE 16 // how far it floats in that time
+// 2026-12-16 his "at je animace rychlejsi, ted pomalu vzletaji nahoru": up for 700 ms (was 900) and 24 px (was 16 at
+// an even pace), fast at first and slowing at the top.
+#define FH_NUM_MS 700 // how long it is up
+#define FH_NUM_RISE 24 // how far it floats in that time
 #define FH_NUM_W 96 // room for the biggest font
 #define FH_NUM_H 32
+// A critical (his "kdyz je crit tak se cisla tresou a jsou lehce vetsi a pulsuji"): a pixel jump every
+// FH_CRIT_SHAKE_MS, and every FH_CRIT_PULSE_MS a flash to white and back (white ones flash yellow). The plain size:
+// digits a pixel heavier "jsou moc tluste kdyz pulzuji a vypadaji smesne" (2026-12-16).
+#define FH_CRIT_SHAKE_MS 50
+#define FH_CRIT_PULSE_MS 90
 
 typedef struct FhNumber {
     int victim;
@@ -60,7 +67,10 @@ typedef struct FhNumber {
     unsigned int born;
     Rect last; // where it was last painted
     bool painted;
+    bool crit;
+    bool lastPulse; // which of the two a critical showed when last painted
     unsigned char px[FH_NUM_W * FH_NUM_H];
+    unsigned char px2[FH_NUM_W * FH_NUM_H]; // a critical's pulse: the flash colour
 } FhNumber;
 
 static bool fh_numbers_on = true;
@@ -78,11 +88,67 @@ static bool fh_number_rect(const FhNumber* n, Rect* out)
     if (age > FH_NUM_MS) {
         age = FH_NUM_MS;
     }
-    out->ulx = x + n->dx;
-    out->uly = y + n->dy - FH_NUM_RISE * age / FH_NUM_MS;
+    int left = FH_NUM_MS - age;
+    int rise = FH_NUM_RISE * (FH_NUM_MS * FH_NUM_MS - left * left) / (FH_NUM_MS * FH_NUM_MS); // eases out
+    int sx = 0;
+    int sy = 0;
+    if (n->crit) {
+        // Its own little hash, never the game's dice: the shake must not move a single roll.
+        unsigned int k = n->born * 2654435761u ^ (unsigned int)(age / FH_CRIT_SHAKE_MS) * 40503u;
+        k ^= k >> 13;
+        k *= 0x5bd1e995u;
+        k ^= k >> 15;
+        sx = (int)(k % 3) - 1;
+        sy = (int)((k / 3) % 3) - 1;
+    }
+    out->ulx = x + n->dx + sx;
+    out->uly = y + n->dy - rise + sy;
     out->lrx = out->ulx + n->w - 1;
     out->lry = out->uly + n->h - 1;
     return true;
+}
+
+static bool fh_number_pulse(const FhNumber* n)
+{
+    return n->crit && (elapsed_time(n->born) / FH_CRIT_PULSE_MS) % 2 == 1;
+}
+
+// The text in vanilla's own glyphs, each stroke `thick` pixels heavier (printed again one pixel right and down), the
+// letters moved apart as much so they do not run together.
+static int fh_thick_width(const char* text, int thick)
+{
+    int w = 0;
+    for (const char* p = text; *p != '\0'; p++) {
+        w += text_char_width(*p) + thick + text_spacing(); // the font asks room for its spacing after the last one too
+    }
+    return w;
+}
+
+static void fh_thick_text(unsigned char* buf, int pitch, const char* text, int thick, int color)
+{
+    int x = 0;
+    for (const char* p = text; *p != '\0'; p++) {
+        char one[2] = { *p, '\0' };
+        int cw = text_char_width(*p);
+        for (int oy = 0; oy <= thick; oy++) {
+            for (int ox = 0; ox <= thick; ox++) {
+                text_to_buf(buf + oy * pitch + x + ox, one, cw + text_spacing(), pitch, color);
+            }
+        }
+        x += cw + thick + text_spacing();
+    }
+}
+
+bool fight_hud_number_over(const Rect* r)
+{
+    for (int i = 0; i < fh_number_count; i++) {
+        Rect at;
+        if (elapsed_time(fh_numbers[i].born) < FH_NUM_MS && fh_number_rect(&fh_numbers[i], &at) && at.lrx >= r->ulx
+            && at.ulx <= r->lrx && at.lry >= r->uly && at.uly <= r->lry) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void fight_hud_note_hit(Object* victim, int damage, bool hit, bool critical)
@@ -138,15 +204,25 @@ void fight_hud_note_hit(Object* victim, int damage, bool hit, bool critical)
     text_font(font);
     FhNumber* n = &fh_numbers[fh_number_count];
     memset(n, 0, sizeof(*n));
-    n->w = text_width(text) + 2;
-    n->h = text_height() + 2;
+    n->crit = critical;
+    // A critical's pulse is the same digits in the flash colour.
+    int thick = 0;
+    n->w = fh_thick_width(text, thick) + 2;
+    n->h = text_height() + thick + 2;
     if (n->w > FH_NUM_W || n->h > FH_NUM_H) {
         text_font(oldFont);
         return;
     }
-    text_to_buf(n->px + n->w + 1, text, n->w - 2, n->w, color);
+    fh_thick_text(n->px + n->w + 1, n->w, text, thick, color);
+    if (critical) {
+        int flash = color == colorTable[FH_RGB(31, 31, 31)] ? colorTable[FH_RGB(31, 29, 8)] : colorTable[FH_RGB(31, 31, 31)];
+        fh_thick_text(n->px2 + n->w + 1, n->w, text, thick, flash);
+    }
     text_font(oldFont);
     buf_outline(n->px, n->w, n->h, n->w, colorTable[FH_RGB(2, 2, 2)]);
+    if (critical) {
+        buf_outline(n->px2, n->w, n->h, n->w, colorTable[FH_RGB(2, 2, 2)]);
+    }
 
     Rect body;
     obj_bound(victim, &body);
@@ -164,8 +240,8 @@ void fight_hud_note_hit(Object* victim, int damage, bool hit, bool critical)
         }
     }
     fh_number_count++;
-    trace_event(TRACE_COMBAT, "hit-number", "who=%d pid=%d text=%s share=%d kill=%d font=%d", victim->id, victim->pid, text,
-        share, kill ? 1 : 0, font);
+    trace_event(TRACE_COMBAT, "hit-number", "who=%d pid=%d text=%s share=%d kill=%d font=%d crit=%d w=%d", victim->id,
+        victim->pid, text, share, kill ? 1 : 0, font, critical ? 1 : 0, n->w);
 }
 
 static void fh_numbers_tick()
@@ -192,13 +268,15 @@ static void fh_numbers_tick()
             n = &fh_numbers[kept];
         }
         kept++;
-        if (shown && (!n->painted || now.ulx != n->last.ulx || now.uly != n->last.uly)) {
+        bool pulse = fh_number_pulse(n);
+        if (shown && (!n->painted || now.ulx != n->last.ulx || now.uly != n->last.uly || pulse != n->lastPulse)) {
             Rect area = now;
             if (n->painted) {
                 rect_min_bound(&now, &n->last, &area);
             }
             n->last = now;
             n->painted = true;
+            n->lastPulse = pulse;
             tile_refresh_rect(&area, map_elevation);
         }
     }
@@ -214,9 +292,10 @@ static void fh_numbers_render(Rect* rect, int elevation)
             || at.lrx < rect->ulx || at.ulx > rect->lrx || at.lry < rect->uly || at.uly > rect->lry) {
             continue;
         }
+        const unsigned char* bits = fh_number_pulse(n) ? n->px2 : n->px;
         for (int py = 0; py < n->h; py++) {
             for (int px = 0; px < n->w; px++) {
-                int c = n->px[py * n->w + px];
+                int c = bits[py * n->w + px];
                 if (c != 0) {
                     tile_overlay_line(rect, at.ulx + px, at.uly + py, at.ulx + px, at.uly + py, c);
                 }

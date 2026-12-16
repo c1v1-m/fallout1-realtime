@@ -1,0 +1,45 @@
+# CRIT NUMBERS (2026-12-16): Sniper + Luck 10 makes every hit a critical; the number shakes, pulses a pixel thicker and back.
+name numbers-crit
+map DESERT1.MAP
+seed 5
+duration 10
+dude tile 20100 rot 2
+dude stat AG 10
+dude stat LK 10
+dude perk 24
+dude hp 400
+dude skill small_guns 200
+dude wield 8
+dude item 29 96
+
+spawn 16777291 20900 rot 5 wield 4 hp 200 hostile
+
+axis 2600 LT 32767
+axis 3200 RT 32767
+axis 3350 RT -32768
+screen 3760
+screen 3830
+screen 3900
+screen 3970
+screen 4040
+screen 4110
+screen 4180
+screen 4250
+screen 4320
+screen 4390
+screen 4460
+axis 4600 RT 32767
+axis 4750 RT -32768
+screen 6100
+screen 6170
+screen 6240
+screen 6310
+screen 6380
+screen 6450
+screen 6520
+screen 6590
+screen 6660
+screen 6730
+screen 6800
+axis 7000 LT -32768
+expect hit-number\] .*crit=1

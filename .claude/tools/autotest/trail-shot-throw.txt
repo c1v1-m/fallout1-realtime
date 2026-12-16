@@ -1,0 +1,13 @@
+# Shot trail on a thrown item (2026-12-16, his "jak je to s thrown itemy"): the dude throws a knife at a radscorpion.
+name trail-shot-throw
+map DESERT1.MAP
+seed 2
+shots 2
+duration 9
+dude tile 20100 rot 2
+dude hp 3000
+dude skill throwing 150
+dude item 45 5
+dude quickslot rb 45
+spawn 16777227 21300 rot 5 hostile hp 999
+at 0 throw

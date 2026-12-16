@@ -42,4 +42,4 @@ note +800 end
 expect \[ACTION/dodge-end\] n=1 why=blocked moved=1\.[0-9]+ dist=1 tile=23908->24108
 expect \[ACTION/dodge-end\] n=2 why=blocked moved=0\.[0-9]+ dist=0 tile=24108->24108
 expect-not \[ACTION/dodge-end\] .*->24308
-expect-count 2 \[ACTION/dodge\] n=\d .*cost=2
+expect-count 2 \[ACTION/dodge\] n=\d .*cost=3

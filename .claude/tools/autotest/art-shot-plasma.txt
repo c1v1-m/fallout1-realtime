@@ -1,0 +1,14 @@
+# Art projectile look photo (2026-12-16, his "laser, plasma, rakety ... aby byly taky tak rozmazané"): the dude fires
+# at a radscorpion 6 tiles off; every frame a shot is in the air is dumped.
+name art-shot-plasma
+map DESERT1.MAP
+seed 2
+shots 2
+duration 9
+dude tile 20100 rot 2
+dude hp 3000
+dude skill energy 150
+dude wield 15
+dude item 39 30
+spawn 16777227 21300 rot 5 hostile hp 999
+at 0 fight

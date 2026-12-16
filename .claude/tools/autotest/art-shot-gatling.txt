@@ -1,0 +1,11 @@
+# Art projectile look photo (2026-12-16): a raider bursts the gatling laser at the dude.
+name art-shot-gatling
+map DESERT1.MAP
+seed 2
+shots 2
+duration 9
+dude tile 20100 rot 2
+dude hp 3000
+dude armor 3
+spawn 16777291 21300 rot 5 wield 28 item 39 60 hostile hp 999
+at 0 idle

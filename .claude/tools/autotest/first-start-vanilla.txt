@@ -1,0 +1,25 @@
+# THE FIRST START (2026-12-16): A on Vanilla sets every row to the original's value (realtime, dodge and flying shots
+# kept); then MODS (pause menu, Preferences, X) shows its top row "Preset" at Vanilla.
+name first-start-vanilla
+map DESERT1.MAP
+seed 1
+duration 16
+open 1000 firststart
+tap +900 A
+note +800 chosen
+open +600 options
+tap +1200 DOWN
+tap +500 DOWN
+tap +500 A
+tap +1400 X
+screen +900
+tap +400 UP
+tap +400 UP
+screen +700
+tap +300 B
+tap +700 B
+tap +700 B
+note +800 end
+expect mods-preset\] preset=vanilla changed=[1-9][0-9]* now=Vanilla
+expect first-start\] choice=vanilla
+expect mods-preset-row\] row=Hit numbers from=1 to=0

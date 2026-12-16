@@ -17,13 +17,15 @@ You need your own copy of Fallout from [Steam](https://store.steampowered.com/ap
 
 - Realtime combat. Everyone moves and attacks at the same time, and you can shoot and keep moving.
 - Every shot flies. Bullets travel at their real speed, each calibre its own, with tracers in a burst. Rockets and plasma you can see coming and step out of, lasers hit at once.
+- Shots are drawn as a soft, see-through blur. Rockets, plasma, laser bolts and thrown items drag a fading blur behind them (MODS **Shot trails**).
+- Aiming (LT) and walking away from the target, the Vault Dweller backs away facing it, a little slower.
 - Enemies fight smarter. They wait for each other and come round a corner together, cover the door you are holding, shoot from where they can see you, reload out of your sight, jump clear of grenades and step out of your line of fire.
 - Enemies see you only with a clear line of sight. When they lose you, they search where they last saw you.
 - Your stats decide how fast you swing, aim and reload. Agility brings your action points back faster.
 - A stimpack heals over the next few seconds in a fight, so hits still hurt while it works. Hold the button and you inject one after another.
 - With the Awareness perk, red dots on the ground show how far a grenade or a rocket will blast, while you aim and while it flies.
 - New perk, Perfect Dodge (level 9, Agility 7): dodge an attack at the last moment and time slows down, and the dodge costs nothing.
-- The damage floats up over whoever was hit, in the game's own floating text, white to red by how hard. It can be switched off in MODS.
+- The damage floats up over whoever was hit, in the game's own floating text, white to red by how hard. A critical hit shakes and pulses, and the use icon steps aside so a number is never hidden behind it. It can be switched off in MODS.
 - Wild Wasteland, a joke you can switch on in MODS: every tenth death rewinds like a video tape, back to your last save.
 - In turn-based fights, lines on the ground show how far you can walk and from where you can still attack, and a strip at the top shows who is next.
 - The whole game plays on a gamepad: fighting, looting, barter, dialogue, the Pip-Boy, the character screen.
@@ -42,6 +44,7 @@ You need your own copy of Fallout from [Steam](https://store.steampowered.com/ap
 - On the Steam Deck it starts straight from the Steam library, in Game Mode.
 - Widescreen at the original scale, smooth movement and VSync. The wider view stops at the edge of the map, using the map edges of the High Resolution Patch that comes with the Steam version.
 - A MODS page in the options, where most of this can be switched back toward the original. To open it, pause the game, open Preferences and press X (M on the keyboard).
+- The first time the game starts, it asks how you want to play: **Vanilla**, the original game in real time (dodge and flying shots stay), or **Mods**, with everything this build adds. The **Preset** row at the top of the MODS page switches between the two later.
 
 ## Install
 

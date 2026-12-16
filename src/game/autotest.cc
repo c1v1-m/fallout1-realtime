@@ -37,6 +37,7 @@
 #include "game/item.h"
 #include "game/loadsave.h"
 #include "game/map.h"
+#include "game/mods_page.h"
 #include "game/scripts.h"
 #include "game/worldmap.h"
 #include "game/object.h"
@@ -421,6 +422,7 @@ enum {
     AT_SCREEN_OPTIONS,
     AT_SCREEN_CREATION,
     AT_SCREEN_SELECTOR,
+    AT_SCREEN_FIRSTSTART, // the first start's Vanilla / Mods (mods_first_start, forced)
     AT_SCREEN_CONTINUE, // not a screen: the menu's CONTINUE, whose load may ask first (loadsave.cc, LoadGameNewest)
 };
 
@@ -439,6 +441,7 @@ static const struct {
     { "options", SDL_CONTROLLER_BUTTON_START, 120 },
     { "creation", -1, 0 },
     { "selector", -1, 0 },
+    { "firststart", -1, 0 },
     { "continue", -1, 0 },
 };
 
@@ -2396,6 +2399,11 @@ static int at_open_screen(int screen)
         gamepad_ui_bump_input_epoch();
         break;
     }
+    case AT_SCREEN_FIRSTSTART:
+        flush_input_buffer();
+        mods_first_start(true);
+        rc = 1;
+        break;
     case AT_SCREEN_CONTINUE:
         flush_input_buffer();
         rc = LoadGameNewest();

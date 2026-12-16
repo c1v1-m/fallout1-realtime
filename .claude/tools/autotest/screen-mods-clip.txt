@@ -28,6 +28,8 @@ tap 7000 UP
 tap 7400 UP
 tap 7800 UP
 tap 8200 UP
+tap 8400 UP
+# +1 UP: Preset row above Combat (2026-12-16)
 screen 9000
 screen 9400
 tap 9600 LB

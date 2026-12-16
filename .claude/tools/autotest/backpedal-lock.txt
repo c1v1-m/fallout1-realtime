@@ -1,0 +1,28 @@
+# BACKING OFF FROM THE LOCK (2026-12-16, his variant "A"): LT held on a standing raider above; the stick up (toward) a
+# moment -- a normal walk, the lock taken -- then down (away): he keeps facing the raider and walks backwards at 70 %;
+# then up again: a normal walk. `screen` = the presented frame: 1 toward, 2-4 backing off, 5 toward again.
+name backpedal-lock
+map DESERT1.MAP
+seed 1
+duration 8
+dude tile 20100 rot 2
+dude hp 300
+spawn 16777291 18900 rot 2 wield 4 hp 999
+
+axis 1200 LT 32767
+axis 1500 LY -32767
+screen +500
+axis +100 LY 32767
+screen +300
+screen +250
+screen +250
+axis +100 LY -32767
+screen +400
+axis +100 LY 0
+axis +100 LT -32768
+note +500 end
+
+# the checks (run.js)
+expect \[ACTION/lock-on\] target=16777291 src=LT
+expect \[FLOW/fm-backpedal\] on=1 target=16777291
+expect \[FLOW/fm-backpedal\] on=0

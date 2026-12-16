@@ -1,0 +1,14 @@
+# The tracer look (2026-12-16, his pick "3 Smouha"): a fading see-through streak. A raider with a 10mm pistol 6 tiles
+# from the dude; every frame a shot is in the air is dumped (shots 2).
+name tracer-blur
+map DESERT1.MAP
+seed 1
+shots 2
+duration 8
+
+
+dude tile 20100 rot 2
+dude hp 3000
+dude armor 3
+
+spawn 16777291 21300 rot 5 wield 8 item 29 40 hostile

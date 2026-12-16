@@ -34,6 +34,9 @@ Object* action_take_explosive_projectile(int* explosionFid);
 // obj_erase_object, just before the free: a realtime flight waiting for its launch drops `obj`.
 void action_notify_object_freed(Object* obj);
 int action_rt_flights_in_air();
+// The launched projectile in pool slot index (0 .. ACTION_RT_FLYING_SLOTS-1), or NULL: none, or hidden.
+#define ACTION_RT_FLYING_SLOTS 16
+Object* action_rt_flying_at(int index);
 int action_attack(Attack* attack);
 int use_an_object(Object* item);
 int a_use_obj(Object* a1, Object* a2, Object* a3);
