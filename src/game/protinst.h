@@ -19,6 +19,9 @@ int obj_destroy(Object* obj);
 int obj_use_radio(Object* item_obj);
 int protinst_use_item(Object* a1, Object* a2);
 int obj_use_item(Object* a1, Object* a2);
+// Lights an unlit flare as Use does (message, lit pid, light, burn timer); -1 = not an unlit flare. The throw lights
+// one this way (actions.cc, 2026-12-17).
+int obj_light_flare(Object* critter, Object* flare);
 int protinst_use_item_on(Object* a1, Object* a2, Object* item);
 int obj_use_item_on(Object* a1, Object* a2, Object* a3);
 int check_scenery_ap_cost(Object* obj, Object* a2);

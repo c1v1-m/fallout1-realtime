@@ -1,0 +1,20 @@
+# AN UNLIT FLARE LIGHTS ON THE THROW (2026-12-17, his "hodil svetlici a nehorela" -> "Ano, zapal ji"): the dude
+# quick-throws an unlit flare at a radscorpion; it lights as it leaves the hand and lands burning.
+# shots: every frame the flare is in the air.
+name flare-throw
+map DESERT1.MAP
+seed 2
+shots 2
+duration 8
+dude tile 20100 rot 2
+dude hp 3000
+dude skill throwing 150
+dude item 79 3
+dude quickslot rb 79
+spawn 16777227 21300 rot 5 hostile hp 999
+at 0 throw
+
+# the checks (run.js)
+expect \[ACTION/flare-lit-on-throw\] id=\d+ pid=205
+expect \[COMBAT/flight\] pid=205
+expect-not \[COMBAT/flight\] pid=79

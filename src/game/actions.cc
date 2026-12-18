@@ -1448,6 +1448,11 @@ static int action_ranged(Attack* attack, int anim)
 
                     item_remove_mult(attack->attacker, weapon, 1);
                     v50 = item_replace(attack->attacker, weapon, weaponFlags & OBJECT_IN_ANY_HAND);
+                    // AN UNLIT FLARE LIGHTS ON THE THROW (2026-12-17, his "hodil svetlici a nehorela" -> "Ano, zapal
+                    // ji"): vanilla flies it cold unless Use lit it first. Only the one split off the stack is lit.
+                    if (weapon->pid == PROTO_ID_FLARE && obj_light_flare(attack->attacker, weapon) == 0) {
+                        trace_event(TRACE_ACTION, "flare-lit-on-throw", "id=%d pid=%d", weapon->id, weapon->pid);
+                    }
                     obj_change_fid(projectile, projectileProto->fid, NULL);
 
                     if (attack->attacker == obj_dude) {

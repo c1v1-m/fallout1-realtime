@@ -19,6 +19,7 @@ You need your own copy of Fallout from [Steam](https://store.steampowered.com/ap
 - Every shot flies. Bullets travel at their real speed, each calibre its own, with tracers in a burst. Rockets and plasma you can see coming and step out of, lasers hit at once.
 - Shots are drawn as a soft, see-through blur. Rockets, plasma, laser bolts and thrown items drag a fading blur behind them (MODS **Shot trails**).
 - Aiming (LT) and walking away from the target, the Vault Dweller backs away facing it, a little slower.
+- Throwing an unlit flare lights it first, so it lands burning.
 - Enemies fight smarter. They wait for each other and come round a corner together, cover the door you are holding, shoot from where they can see you, reload out of your sight, jump clear of grenades and step out of your line of fire.
 - Enemies see you only with a clear line of sight. When they lose you, they search where they last saw you.
 - Your stats decide how fast you swing, aim and reload. Agility brings your action points back faster.
