@@ -118,16 +118,16 @@ static constexpr ModsOption mods_options[MODS_COUNT] = {
     {
         // Not a lever of its own: it sets the rows below (mods_presets). "Custom" is only shown, never stepped to.
         "Preset",
-        { "Vanilla", "Mods", "Custom" },
+        { "Vanilla", "Enhanced", "Custom" },
         {
-            "The original game in real time. Dodge and flying shots stay,",
-            "This build as it ships: hit numbers, Wild Wasteland, smooth",
+            "The original game in real time. Only the dodge and flying",
+            "Everything this build adds; each row below can go off.",
             "Your own mix of the rows below.",
         },
         {
-            "every other extra is off. Screen and language are untouched.",
-            "movement and the rest. Screen and language are untouched.",
-            "LB / RB sets Vanilla or Mods again.",
+            "shots are added. Screen and language are untouched.",
+            "Screen and language are untouched.",
+            "LB / RB sets Vanilla or Enhanced again.",
         },
         3,
     },
@@ -1809,7 +1809,23 @@ void mods_page()
 // anything is played -- Vanilla (the original in real time) or Mods (this build as it ships). Afterwards MODS'
 // top row "Preset" switches between them. Shown until a choice is made; the cfg remembers it (first_start_done).
 #define MODS_FS_W 440
-#define MODS_FS_H 190
+#define MODS_FS_H 214
+
+// The picker says more than the two help lines of the MODS row (his "trochu vypsal co to dela pri vyberu", 2026-12-18).
+static const char* const mods_fs_text[2][4] = {
+    {
+        "The original game, played in real time.",
+        "Only the dodge and flying shots are added.",
+        "Everything else is as it was in 1997.",
+        "",
+    },
+    {
+        "Everything this build adds:",
+        "smarter enemies, a smooth camera, hit numbers,",
+        "shot trails, encounter spotting and more.",
+        "Each one can be switched off in MODS.",
+    },
+};
 
 static void mods_fs_draw(int win, int sel)
 {
@@ -1835,9 +1851,10 @@ static void mods_fs_draw(int win, int sel)
 
     int helpY = 16 + lineH + 20 + 2 * (lineH + 10) + 8;
     draw_line(buf, pitch, MODS_PAD, helpY - 6, MODS_FS_W - MODS_PAD, helpY - 6, colorTable[992]);
-    text_to_buf(buf + (helpY + 2) * pitch + MODS_PAD, mods_options[MODS_PRESET].help[sel], pitch, pitch, colorTable[992]);
-    text_to_buf(buf + (helpY + 4 + lineH) * pitch + MODS_PAD, mods_options[MODS_PRESET].help2[sel], pitch, pitch,
-        colorTable[992]);
+    for (int line = 0; line < 4; line++) {
+        text_to_buf(buf + (helpY + 2 + line * (lineH + 2)) * pitch + MODS_PAD, mods_fs_text[sel][line], pitch, pitch,
+            colorTable[992]);
+    }
 
     const char* later = "Change it later: Preferences, X Mods, Preset.";
     const char* hint = "A / Enter choose";

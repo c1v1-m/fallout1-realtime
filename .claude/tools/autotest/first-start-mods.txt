@@ -11,5 +11,5 @@ screen +500
 tap +300 A
 note +800 end
 expect first-start\] shown force=1
-expect mods-preset\] preset=mods changed=0 now=Mods
+expect mods-preset\] preset=mods changed=0 now=Enhanced
 expect first-start\] choice=mods

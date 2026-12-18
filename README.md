@@ -45,7 +45,7 @@ You need your own copy of Fallout from [Steam](https://store.steampowered.com/ap
 - On the Steam Deck it starts straight from the Steam library, in Game Mode.
 - Widescreen at the original scale, smooth movement and VSync. The wider view stops at the edge of the map, using the map edges of the High Resolution Patch that comes with the Steam version.
 - A MODS page in the options, where most of this can be switched back toward the original. To open it, pause the game, open Preferences and press X (M on the keyboard).
-- The first time the game starts, it asks how you want to play: **Vanilla**, the original game in real time (dodge and flying shots stay), or **Mods**, with everything this build adds. The **Preset** row at the top of the MODS page switches between the two later.
+- The first time the game starts, it asks how you want to play: **Vanilla**, the original game in real time (dodge and flying shots stay), or **Enhanced**, with everything this build adds. The **Preset** row at the top of the MODS page switches between the two later.
 
 ## Install
 
