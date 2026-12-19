@@ -140,8 +140,8 @@ static constexpr ModsOption mods_options[MODS_COUNT] = {
             "Fights in real time, as this build plays them.",
         },
         {
-            "Switches at once, or when the fight ends.",
-            "Switches at once, or when the fight ends.",
+            "Switches at once, also mid-fight.",
+            "Switches at once, also mid-fight.",
         },
         2,
     },

@@ -626,6 +626,16 @@ void combat_rt_set_realtime_pending(int realtime);
 // for the trace.
 void combat_rt_apply_combat_mode(const char* why);
 
+// THE SWITCH IN THE MIDDLE OF A FIGHT (2026-12-18). Realtime -> Turn-based: combat() takes the critters realtime had
+// fighting into its first round (joiner = in the list, with the target it had; done = the list is used up).
+// Turn-based -> Realtime: out_wanted = the mode was switched to Realtime during the dude's turn, which ends the fight
+// loop; note_enemy = one who was after `target` there, told to attack again once Realtime runs.
+bool combat_rt_tb_switch_join_pending();
+bool combat_rt_tb_switch_joiner(Object* critter, Object** target);
+void combat_rt_tb_switch_join_done();
+bool combat_rt_tb_switch_out_wanted();
+void combat_rt_tb_switch_note_enemy(Object* critter, Object* target);
+
 // combat_begin, Turn-based only: an original fight starts. What the world layer was doing to the dude
 // stops here (the free mover, a dodge's slide and its i-frames, a cut weapon swap, a queued loot walk, the
 // HP roll only the main loop ticks, a radial wheel and its pause of the engine's background processes) and he

@@ -18430,6 +18430,8 @@ static void rt_update_actor(RtActor* a, float dt)
 // fire; losers keep their AP and re-contend next frame. Eligibility is
 // re-validated at grant time, so a target that died/fled or an attacker that
 // started animating since recording its intent is dropped.
+static bool rt_switch_draining();
+
 static void rt_resolve_attacks(float dt)
 {
     // Decay the latched player intent so a one-shot mouse click eventually
@@ -18445,6 +18447,11 @@ static void rt_resolve_attacks(float dt)
             rt_player_intent_target = NULL;
             rt_player_intent_loc = HIT_LOCATION_UNCALLED;
         }
+    }
+
+    // The fight goes Turn-based as soon as what is in the air has landed: nobody starts a new blow meanwhile.
+    if (rt_switch_draining()) {
+        return;
     }
 
     // Player attack eligibility, computed up front. The gates: the target is a live
@@ -19374,28 +19381,131 @@ static bool rt_realtime_unfinished()
 // THE MODE SWITCHES AS SOON AS NO FIGHT IS ON (his "Ano, přidej" 2026-12-02, after "turn based se dá přepínat
 // tlačítkem na gamepadu?"). The pause menu's X and MODS "Combat" set the pending value and the cfg; the first world
 // frame without a fight hands the game to it -- at once out of a fight, the moment one ends otherwise (until then
-// only a load or a new game did, from combat_rt_reset, which still applies it too). Never in the middle of a fight:
-// neither scheduler can take over the other's fight half-way, so a press in one waits for its end.
+// only a load or a new game did, from combat_rt_reset, which still applies it too). In the middle of a
+// fight the one scheduler hands it to the other (2026-12-18, below).
 // Leaving Realtime, realtime's leftovers on the critters go, as a Turn-based load clears them (combat_load): a
 // whoHitMe, an ENGAGING or a damageLastTurn makes combatai_want_to_join say yes, and that critter would join the
 // first original fight on its floor and refuse every END COMBAT. Leaving Turn-based there is nothing to clear
 // (combat_over did). Either way the lock and the Turn-based lock list go (each mode picks its own), and the AP
 // strip is repainted by the mode now running.
+// THE SWITCH IN THE MIDDLE OF A FIGHT (his "Ano, hned" 2026-12-18, after "vyzkoušej, jestli jde přepnout do turn based
+// během kombatu": the press used to wait for the fight's end). Realtime -> Turn-based: the blows in the air land and the
+// hit bodies settle first (no new attack starts meanwhile, rt_resolve_attacks), then everyone realtime had fighting is
+// handed to vanilla's combat() -- he takes the first turn, they join at once with the target they had (combat_rt_tb_-
+// switch_joiner). Turn-based -> Realtime: his turn ends (combat_input), combat() lets go and remembers who was after
+// whom (combat_rt_tb_switch_note_enemy); here, in Realtime, each is told to attack again.
+#define RT_SWITCH_MAX 64
+static Object* rt_switch_join[RT_SWITCH_MAX];
+static Object* rt_switch_join_target[RT_SWITCH_MAX];
+static int rt_switch_join_count = 0;
+static bool rt_switch_join_live = false;
+static Object* rt_switch_enemy[RT_SWITCH_MAX];
+static Object* rt_switch_enemy_target[RT_SWITCH_MAX];
+static int rt_switch_enemy_count = 0;
+static bool rt_switch_wait_traced = false;
+
+// A Realtime fight waits for the switch to Turn-based: no new attack starts (rt_resolve_attacks).
+static bool rt_switch_draining()
+{
+    return rt_realtime && rt_realtime_pending == 0 && (rt_engaged || isInCombat());
+}
+
+bool combat_rt_tb_switch_join_pending()
+{
+    return rt_switch_join_live;
+}
+
+bool combat_rt_tb_switch_joiner(Object* critter, Object** target)
+{
+    for (int i = 0; i < rt_switch_join_count; i++) {
+        if (rt_switch_join[i] == critter) {
+            *target = rt_switch_join_target[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+void combat_rt_tb_switch_join_done()
+{
+    rt_switch_join_count = 0;
+    rt_switch_join_live = false;
+}
+
+bool combat_rt_tb_switch_out_wanted()
+{
+    return rt_realtime_pending != 0 && !rt_realtime;
+}
+
+void combat_rt_tb_switch_note_enemy(Object* critter, Object* target)
+{
+    if (critter != NULL && target != NULL && rt_switch_enemy_count < RT_SWITCH_MAX) {
+        rt_switch_enemy[rt_switch_enemy_count] = critter;
+        rt_switch_enemy_target[rt_switch_enemy_count] = target;
+        rt_switch_enemy_count++;
+    }
+}
+
 static void rt_combat_mode_switch_tick()
 {
     bool want = rt_realtime_pending != 0;
     if (want == rt_realtime || obj_dude == NULL) {
+        rt_switch_enemy_count = 0;
         return;
     }
-    if (isInCombat() || rt_engaged || dialog_active()) {
+    if (dialog_active()) {
         return;
+    }
+    bool midFight = false;
+    if (isInCombat() || rt_engaged) {
+        // A Turn-based fight ends its own loop for the switch (combat_input); only Realtime's is taken over here.
+        if (want) {
+            return;
+        }
+        midFight = true;
     }
     if (!want && rt_realtime_unfinished()) {
+        if (midFight && !rt_switch_wait_traced) {
+            rt_switch_wait_traced = true;
+            trace_event(TRACE_FLOW, "combat-switch-wait", "inflight=%d t=%.2f", rt_inflight_count, rt_clock);
+        }
         return;
+    }
+    rt_switch_wait_traced = false;
+
+    // Everyone realtime had fighting goes into the Turn-based fight, with the target it had.
+    if (midFight) {
+        rt_switch_join_count = 0;
+        for (int i = 0; i < rt_actor_count; i++) {
+            RtActor* a = &rt_actors[i];
+            if (a->obj == NULL || a->state == RT_IDLE || !rt_is_combatant(a->obj) || critter_is_dead(a->obj)
+                || a->obj->elevation != obj_dude->elevation || rt_switch_join_count >= RT_SWITCH_MAX) {
+                continue;
+            }
+            Object* tgt = a->target != NULL ? a->target : (a->hostile ? obj_dude : NULL);
+            rt_switch_join[rt_switch_join_count] = a->obj;
+            rt_switch_join_target[rt_switch_join_count] = tgt;
+            rt_switch_join_count++;
+        }
+        for (int i = 0; i < rt_actor_count; i++) {
+            RtActor* a = &rt_actors[i];
+            a->state = RT_IDLE;
+            a->target = NULL;
+            a->no_path_since = -1.0f;
+            a->unperceived_since = -1.0f;
+            a->target_unseen = false;
+            a->weapon_checked = false;
+        }
+        rt_forget_fight_hurts();
+        rt_focus_clear_all("mode-switch");
+        rt_squad_fight_over();
+        rt_engaged = false;
+        combat_state &= ~COMBAT_STATE_0x01;
+        rt_switch_join_live = true;
     }
 
     int cleared = 0;
-    if (!want) {
+    if (!want && !midFight) {
         for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
             for (Object* obj = obj_find_first_at(elevation); obj != NULL; obj = obj_find_next_at()) {
                 if (PID_TYPE(obj->pid) != OBJ_TYPE_CRITTER) {
@@ -19447,9 +19557,26 @@ static void rt_combat_mode_switch_tick()
         rt_tb_presses_rearm();
     }
 
-    trace_event(TRACE_FLOW, "combat-switch", "to=%s cleared=%d", want ? "realtime" : "turn-based", cleared);
+    trace_event(TRACE_FLOW, "combat-switch", "to=%s cleared=%d mid=%d join=%d enemies=%d", want ? "realtime" : "turn-based",
+        cleared, midFight ? 1 : 0, rt_switch_join_count, rt_switch_enemy_count);
     combat_rt_apply_combat_mode("switch");
     display_print(want ? "Realtime combat." : "Turn-based combat.");
+
+    // Out of a Turn-based fight its enemies come after him again, now in Realtime.
+    if (want) {
+        for (int i = 0; i < rt_switch_enemy_count; i++) {
+            Object* c = rt_switch_enemy[i];
+            if (c != NULL && !critter_is_dead(c) && c->elevation == obj_dude->elevation) {
+                combat_rt_notify_attack(c, rt_switch_enemy_target[i]);
+            }
+        }
+    }
+    rt_switch_enemy_count = 0;
+
+    // ...and into one, the fight starts now, as a script's attack() would start it (scripts_check_state).
+    if (midFight) {
+        scripts_request_combat(NULL);
+    }
 }
 
 void combat_rt_tb_fight_begin()

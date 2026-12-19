@@ -28,6 +28,7 @@ You need your own copy of Fallout from [Steam](https://store.steampowered.com/ap
 - New perk, Perfect Dodge (level 9, Agility 7): dodge an attack at the last moment and time slows down, and the dodge costs nothing.
 - The damage floats up over whoever was hit, in the game's own floating text, white to red by how hard. A critical hit shakes and pulses, and the use icon steps aside so a number is never hidden behind it. It can be switched off in MODS.
 - Wild Wasteland, a joke you can switch on in MODS: every tenth death rewinds like a video tape, back to your last save.
+- **Turn-based combat (work in progress).** Switch between real time and turns with X in the pause menu or MODS **Combat**, also in the middle of a fight. Expect rough edges.
 - In turn-based fights, lines on the ground show how far you can walk and from where you can still attack, and a strip at the top shows who is next.
 - The whole game plays on a gamepad: fighting, looting, barter, dialogue, the Pip-Boy, the character screen.
 - With a pad, the screens show which pad button does what: the interface bar, the use icon, dialogue, the inventory, character selection and the character screen.

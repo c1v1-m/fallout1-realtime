@@ -43,4 +43,3 @@ expect \[ACTION/move-unblocked\] .*why=mode-switch
 expect \[ACTION/dodge\] n=\d ang=180 .*cost=0
 expect \[ACTION/dodge-end\] n=\d why=done
 expect-not \[ACTION/dodge-refused\]
-expect-not \[COMBAT/tb-begin\]

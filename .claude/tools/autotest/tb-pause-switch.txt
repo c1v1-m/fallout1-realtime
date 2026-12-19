@@ -48,6 +48,7 @@ expect \[COMBAT/tb-begin\] resume=0 atk=18000
 expect \[COMBAT/tb-turn\] round=1 who=DUDE
 expect \[FLOW/pause-combat\] value=realtime by=pause-x
 # chosen in the original fight: no switch while it goes on
-expect-not \[FLOW/combat-mode\] mode=realtime was=turn-based
+expect \[COMBAT/tb-end\] why=switch
+expect \[FLOW/combat-mode\] mode=realtime was=turn-based why=switch
 expect-count 1 autotest\] screen t=
 expect-not WARN/autotest\] wait-timeout

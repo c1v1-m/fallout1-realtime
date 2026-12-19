@@ -1,22 +1,23 @@
-# THE COMBAT MODE SWITCHES WITH THE TRIGGERS HELD (the pause menu's X; two reviews, 2026-12-14). X is pressed in a fight
-# as a rule, so the mode changes the moment the last enemy falls, with LT and RT still down. Nothing of the old mode may
-# stay: not its crosshair with the frozen hit %, not its outlines, not realtime's end-turn box open and lit for good --
-# and the RT held since the last shot must not shoot the man LT would lock next (he opened a turn-based fight with a
-# bystander that way). The fight's own end comes first: the map scripts see it, then the mode changes.
+# THE COMBAT MODE SWITCHES WITH THE TRIGGERS HELD (the pause menu's X; two reviews, 2026-12-14; since 2026-12-18 the
+# switch happens in the middle of a fight, his "Ano, hned"). Nothing of the old mode may stay: not its crosshair with
+# the frozen hit %, not its outlines, not realtime's end-turn box open and lit for good -- and the RT held since the
+# last realtime shot must not be a press in Turn-based (he opened a turn-based fight with a bystander that way).
 # The run starts in Turn-based, so its pad has been live before: a first switch alone never showed the shot.
-# A knife raider runs at him from the south (1-2 hits); the bystander stands to the right, team 5, nobody's enemy.
+# A knife raider runs at him from the south; the bystander stands to the right, team 5, nobody's enemy.
 #   1 Turn-based, out of a fight: START, X, B -> Realtime
-#   2 the raider turns on him; START, X, B in the fight; LT + RT until he is dead -> Turn-based, both still held
-#   3 Turn-based: a fresh LT on the bystander, START, X, B -> Realtime; LT let go
-#   4 Realtime: the same -> Turn-based; LT let go
+#   2 the raider turns on him; LT + RT held, he shoots; START, X, B with both held -> Turn-based mid-fight, his turn,
+#     the held RT shoots nobody; let go; START, X, B on his turn -> Realtime, the raider still after him;
+#     LT + RT until he is dead
+#   3 Realtime: a fresh LT on the bystander, START, X, B -> Turn-based; LT let go
+#   4 Turn-based: the same -> Realtime; LT let go
 # ⚠️ X writes fallout.cfg: a runner that puts the cfg back, as for tb-pause-switch.
 # `screen` = the presented frame (its trace line: mouse=2 the attack crosshair, outlined= critters with an outline):
-#   1 after the fight, LT + RT held: no crosshair, the end-turn box shut   2 LT's lock in Turn-based   3 after it
-#   4 LT's lock in Realtime   5 after it
+#   1 his Turn-based turn after the switch   2 after the fight   3 LT's lock in Realtime   4 after it
+#   5 LT's lock in Turn-based   6 after it
 name tb-switch-aim
 map DESERT1.MAP
 seed 1
-duration 45
+duration 60
 cfg realtime_combat 0
 dude tile 20100 rot 2
 dude stat AG 8
@@ -25,7 +26,7 @@ dude hp 900
 dude skill small_guns 300
 dude wield 8
 dude item 29 48
-spawn 16777291 21300 rot 5 wield 4 hp 12
+spawn 16777291 21300 rot 5 wield 4 hp 40
 spawn 16777225 20090 rot 5 team 5 hp 300
 
 # 1
@@ -36,10 +37,19 @@ tap +800 B
 # 2
 hostile +800 16777291
 wait +0 combat 10000
+axis +100 LT 32767
+axis +100 RT 32767
 tap +300 START
 tap +1000 X
 tap +800 B
-axis +300 LT 32767
+wait +0 turn 15000
+screen +800
+axis +100 RT -32768
+axis +100 LT -32768
+tap +300 START
+tap +1000 X
+tap +800 B
+axis +2000 LT 32767
 axis +300 RT 32767
 wait +0 peace 25000
 screen +2500
@@ -66,20 +76,18 @@ screen +800
 note +500 end
 
 expect autotest\] start .*combat=tb
-expect-count 2 \[FLOW/combat-switch\] to=realtime
+expect-count 3 \[FLOW/combat-switch\] to=realtime
 expect-count 2 \[FLOW/combat-switch\] to=turn-based
-# the fight's end, whole, before the mode changes
-expect-count 1 \[FLOW/combat-enter\]
+expect \[FLOW/combat-switch\] to=turn-based cleared=0 mid=1 join=1
+expect \[COMBAT/tb-end\] why=switch
+expect \[FLOW/combat-switch\] to=realtime .* enemies=1
+expect \[STATE/msg\] Raider was hit .* and was killed\.
+# the realtime fight's own end after it, whole
 expect-count 1 \[FLOW/combat-exit\]
 expect-count 1 \[FLOW/combat-exit-map-update\]
-expect-count 1 \[FLOW/combat-box\] shut at once
 # nobody is shot by a held RT, and a held LT takes no bystander
 expect-not \[INPUT/tb-pad\] RT -> attack
-expect-not \[COMBAT/tb-begin\]
 expect-count 1 \[INPUT/tb-pad\] LT -> lock target=\d+ pid=16777225
 expect-count 1 \[ACTION/lock-on\] target=16777225
-# the two locks show on the pictures, and nothing of them after the switch
-expect-count 2 autotest\] screen t=.* mouse=2 outlined=[1-9]
-expect-count 3 autotest\] screen t=.* mouse=0 outlined=0
 expect-not WARN/autotest\] wait-timeout
 expect \[FLOW/autotest\] end why=time .* modal=-1

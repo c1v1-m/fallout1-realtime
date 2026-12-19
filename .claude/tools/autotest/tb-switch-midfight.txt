@@ -1,0 +1,52 @@
+# THE MODE SWITCHES IN THE MIDDLE OF A FIGHT (his "Ano, hned" 2026-12-18; the press used to wait for the fight's end).
+# Realtime fight with a tough knife raider; START, X, B in the middle of it -> Turn-based at once, the raider in the
+# fight, he has the first turn; on that turn START, X, B again -> Realtime, the raider still after him; he kills it.
+#   screen 1 = his Turn-based turn   2 = Realtime again, still fighting   3 = after the fight
+name tb-switch-midfight
+map DESERT1.MAP
+seed 1
+duration 60
+cfg realtime_combat 1
+dude tile 20100 rot 2
+dude stat AG 8
+dude stat PE 8
+dude hp 900
+dude skill small_guns 300
+dude wield 8
+dude item 29 48
+spawn 16777291 21300 rot 5 wield 4 hp 60
+
+hostile 1500 16777291
+wait +0 combat 10000
+note +1500 midfight-press
+tap +0 START
+tap +1000 X
+tap +800 B
+wait +0 turn 15000
+screen +800
+note +200 his-turn-press
+tap +0 START
+tap +1000 X
+tap +800 B
+note +4000 realtime-again
+screen +0
+axis +300 LT 32767
+axis +300 RT 32767
+wait +0 peace 25000
+axis +100 RT -32768
+axis +100 LT -32768
+screen +3000
+note +500 end
+
+expect autotest\] start .*combat=rt
+expect \[FLOW/pause-combat\] value=turn-based by=pause-x
+expect \[FLOW/combat-switch\] to=turn-based cleared=0 mid=1 join=1
+expect \[COMBAT/tb-switch-join\] joined=1 com=2
+expect \[COMBAT/tb-begin\] resume=0 .* com=2
+expect \[COMBAT/tb-turn\] round=1 who=DUDE
+expect \[FLOW/pause-combat\] value=realtime by=pause-x
+expect \[COMBAT/tb-end\] why=switch
+expect \[FLOW/combat-switch\] to=realtime cleared=0 mid=0 join=0 enemies=1
+expect-count 2 \[FLOW/combat-enter\]
+expect \[STATE/msg\] Raider was hit .* and was killed\.
+expect-not WARN/autotest\] wait-timeout
