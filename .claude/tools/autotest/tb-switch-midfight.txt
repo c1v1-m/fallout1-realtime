@@ -48,5 +48,6 @@ expect \[FLOW/pause-combat\] value=realtime by=pause-x
 expect \[COMBAT/tb-end\] why=switch
 expect \[FLOW/combat-switch\] to=realtime cleared=0 mid=0 join=0 enemies=1
 expect-count 2 \[FLOW/combat-enter\]
-expect \[STATE/msg\] Raider was hit .* and was killed\.
+# (the hurt raider may run instead of dying: the fight ends either way)
+expect \[FLOW/combat-exit\]
 expect-not WARN/autotest\] wait-timeout
